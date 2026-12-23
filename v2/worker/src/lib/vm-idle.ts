@@ -18,32 +18,15 @@
  * - At most `VM_IDLE_TIMEOUT_HARD_MAX_S` (540): a VM's ref lease is 600 s from its last command and its container's
  *   orphan guard destroys a container nobody addressed for 10 minutes, so a longer window would be cut there anyway.
  * - At most what one idle period costs for `VM_IDLE_PERIOD_BUDGET_USD` ($0.01) at the VM's size: 540 s at standard-1
- *   and standard-2, 473 s at standard-3, 318 s at standard-4. A cent is 1.5 times the mean model cost of a production
+ *   and standard-2, 473 s at standard-3, 318 s at standard-4, 159 s at 24 GiB and 40 GB. The same budget bounds
+ *   the funded default for custom sizes. A cent is 1.5 times the mean model cost of a production
  *   run that used a VM (7 days to 2026-12-08: $0.0066), so an idle period never costs more than the run it follows,
  *   and a size that costs more per second idles for less.
  */
 import { ApiError } from "../types.ts";
-import { CF_CONTAINER_RATES, VM_SIZE_SPECS, type VmSize } from "./vm-size.ts";
+import { maxVmIdleTimeoutS, VM_IDLE_PERIOD_BUDGET_USD, VM_IDLE_TIMEOUT_MIN_S, vmSizeKey, type VmSize } from "./vm-size.ts";
 
-export const VM_IDLE_TIMEOUT_MIN_S = 60;
-export const VM_IDLE_TIMEOUT_HARD_MAX_S = 540;
-export const VM_IDLE_PERIOD_BUDGET_USD = 0.01;
-
-/**
- * What one idle second of a VM at `size` costs Cloudflare (and so camelRun), USD: provisioned memory and disk; no
- * vCPU, which Cloudflare bills on active use only. standard-1 $0.00001056, standard-2 $0.00001584, standard-3
- * $0.00002112, standard-4 $0.0000314.
- */
-export function vmIdleUsdPerSecond(size: VmSize): number {
-  const spec = VM_SIZE_SPECS[size];
-  const r = CF_CONTAINER_RATES;
-  return Number((spec.memoryGib * r.memoryGibSecondUsd + spec.diskGb * r.diskGbSecondUsd).toFixed(12));
-}
-
-/** The longest idle window a VM at `size` may have: the cost budget per idle period, within the lease bound. */
-export function maxVmIdleTimeoutS(size: VmSize): number {
-  return Math.min(VM_IDLE_TIMEOUT_HARD_MAX_S, Math.floor(VM_IDLE_PERIOD_BUDGET_USD / vmIdleUsdPerSecond(size)));
-}
+export { maxVmIdleTimeoutS, vmIdleUsdPerSecond, VM_IDLE_PERIOD_BUDGET_USD, VM_IDLE_TIMEOUT_MIN_S, VM_IDLE_TIMEOUT_HARD_MAX_S } from "./vm-size.ts";
 
 /**
  * Validates `sandbox.idleTimeoutSeconds` on an agent upsert for a VM at `size` (the agent's effective instance type):
@@ -57,7 +40,7 @@ export function normalizeVmIdleTimeout(raw: unknown, size: VmSize, field = "sand
     throw new ApiError(
       400,
       "invalid_idle_timeout",
-      `\`${field}\` must be a whole number of seconds from ${VM_IDLE_TIMEOUT_MIN_S} to ${max} at ${size} ` +
+      `\`${field}\` must be a whole number of seconds from ${VM_IDLE_TIMEOUT_MIN_S} to ${max} at ${vmSizeKey(size)} ` +
         `(an idle period costs camelRun at most $${VM_IDLE_PERIOD_BUDGET_USD.toFixed(2)}), or null for the default`,
     );
   }

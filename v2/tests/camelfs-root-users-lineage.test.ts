@@ -19,7 +19,7 @@ const hooks = containerHooks();
 after(() => hooks.deregister());
 
 const { CamelfsLineageDO } = await import("../worker/src/camelfs/lineage-do.ts");
-const { effectiveVmSize } = await import("../worker/src/lib/vm-size.ts");
+const { deploymentVmSize } = await import("../worker/src/lib/vm-size.ts");
 
 function createLineageStorage(t: TestContext) {
   const db = new DatabaseSync(":memory:");
@@ -91,7 +91,7 @@ function makeEnv(opts: {
           enteredAt: Date.now(),
           initMs: 1,
           egressKey: "",
-          sizeKey: effectiveVmSize(null, {} as Env),
+          sizeKey: deploymentVmSize({} as Env),
         }),
         destroyContainer: async () => {
           opts.onDestroy?.(vmId);
@@ -161,7 +161,7 @@ describe("CamelfsLineageDO always-on root users invariants", () => {
     await lineage.createLineage({ lineage: "lin_warm", tenantId: "tnt_1" });
     const head = store.db.prepare("SELECT commit_hash FROM refs WHERE name = 'refs/heads/main'").get() as { commit_hash: string };
     const now = Date.now();
-    const defaultSize = effectiveVmSize(null, env);
+    const defaultSize = deploymentVmSize(env);
 
     // Plant a warm pre-Phase-2 non-root VM row (access_key='', root_users=0).
     store.db.prepare(

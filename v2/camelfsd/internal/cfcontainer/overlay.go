@@ -102,7 +102,7 @@ const upperTmpfsSize = "512m"
 var upperDiskMinFreeBytes uint64 = 1536 << 20
 
 // upperOnDisk reports whether the writable layer goes directly on the filesystem of dir. On Cloudflare Containers the
-// daemon's data directory is on the container's own ext4 disk (8-20 GB by instance type), where the root users
+// daemon's data directory is on the container's own ext4 disk (up to 40 GB by instance type), where the root users
 // sandbox's image layers (rootns.go) already keep their upper layers. overlayfs needs an upper layer with d_type,
 // trusted.* xattrs and whiteout device nodes: ext4, xfs and btrfs have them; tmpfs is mounted for the rest (overlayfs,
 // FUSE, 9p, virtiofs). The disk is shared with /tmp, caches and environment builds, so the workspace may use what is

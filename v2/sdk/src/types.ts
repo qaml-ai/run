@@ -297,11 +297,22 @@ export interface AgentConfig {
   /** Concurrency and delegation settings (`{ maxParallel?: number }`); `null` clears back to defaults. */
   delegate?: DelegateConfig | null;
 }
+/** Custom Cloudflare Containers resources. All three fields are required. */
+export interface CustomSandboxInstanceType {
+  /** 0.0625–8 vCPU. */
+  vcpu: number;
+  /** 256–24576 MiB, whole numbers only. */
+  memoryMib: number;
+  /** 2000–40000 MB, whole numbers only. The image must fit on this disk. */
+  diskMb: number;
+}
 /**
- * A workspace VM size (see API_V2.md, `sandbox.instanceType`): `standard-2` (the default: 1 vCPU, 6 GiB, 12 GB),
+ * Named workspace sizes (see API_V2.md, `sandbox.instanceType`): `standard-2` (the hosted default: 1 vCPU, 6 GiB, 12 GB),
  * `standard-1` (the cheaper option: 1/2 vCPU, 4 GiB, 8 GB), `standard-3` (2 vCPU, 8 GiB, 16 GB), `standard-4` (4 vCPU, 12 GiB, 20 GB).
  */
-export type SandboxInstanceType = "standard-1" | "standard-2" | "standard-3" | "standard-4";
+export type NamedSandboxInstanceType = "standard-1" | "standard-2" | "standard-3" | "standard-4";
+export type SandboxInstanceType = NamedSandboxInstanceType | CustomSandboxInstanceType;
+export type SandboxInstanceKey = NamedSandboxInstanceType | `custom:${number}:${number}:${number}`;
 /** Workspace VM prewarm policy (`sandbox.prewarm`): `"auto"` (default), `"always"`, or `"never"`. */
 export type SandboxPrewarmMode = "auto" | "always" | "never";
 /** A sandbox environment (see API_V2.md, `sandbox`). */
@@ -419,7 +430,7 @@ export interface UpsertOptions {
   createOnly?: boolean;
 }
 export type DefinitionConfig = Omit<AgentConfig, "tools" | "definition" | "toolIdentity"> & { name?: string; tools?: ToolDefinition[]; };
-export interface AgentDefinition extends DefinitionConfig { slug: string; createdAt?: number; updatedAt?: number; }
+export interface AgentDefinition extends DefinitionConfig { slug: string; config: DefinitionConfig; createdAt?: number; updatedAt?: number; }
 
 export interface SkillUpsertInput {
   name?: string;
@@ -633,8 +644,8 @@ export interface RunUsage {
   vmMs: number;
   /** What `vmMs` cost (included in `costUsd`): each command's VM time at its instance type's price, Cloudflare's cost. */
   vmUsd?: number;
-  /** `vmMs` by the instance type its VM ran at. */
-  vmMsByInstanceType?: Partial<Record<SandboxInstanceType, number>>;
+  /** `vmMs` by named size or `custom:<vcpu>:<memoryMib>:<diskMb>`. */
+  vmMsByInstanceType?: Partial<Record<SandboxInstanceKey, number>>;
   agentMs?: number;
   /** web_search calls a provider answered, and their cost (included in `costUsd`). */
   webSearches?: number;
@@ -1035,7 +1046,7 @@ export interface SwarmWorkerConfig {
   webProviders?: WebProviders | null;
   search?: SearchConfig | null;
   workspace?: WorkspaceAccess | null;
-  sandbox?: SandboxEnvironment | null;
+  sandbox?: AgentConfig["sandbox"];
 }
 
 export type SwarmTarget =

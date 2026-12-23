@@ -52,6 +52,8 @@ writeFileSync(config, JSON.stringify({
     DEFAULT_MODEL: "mock/echo",
     ALLOW_MOCK_MODELS: "1",
     CAMELFS_URL: "",
+    // Validate and persist requested sizes without starting a VM.
+    CAMELFS_VM_SIZES: "on",
     CAMELFS_VM_PREWARM: "off",
     DURABLE_TASK_ENGINE: "durable_object",
     CHANNEL_TELEGRAM_API_URL: `http://127.0.0.1:${tgPort}/tg`,
@@ -69,13 +71,14 @@ writeFileSync(config, JSON.stringify({
       { name: "CHANNEL_DO", class_name: "ChannelDO" },
       { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
       { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
+      { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
       { name: "DURABLE_TASK_DO", class_name: "DurableTaskDO" },
     ],
     code_update_strategy: { mode: "deferred", max_delay: 86400 },
   },
   migrations: [{
     tag: "v1",
-    new_sqlite_classes: ["TenantDO", "SignupGuardDO", "AgentDO", "ChannelDO", "VoiceCallDO", "CamelfsLineageDO", "DurableTaskDO"],
+    new_sqlite_classes: ["TenantDO", "SignupGuardDO", "AgentDO", "ChannelDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO", "DurableTaskDO"],
   }],
 }));
 

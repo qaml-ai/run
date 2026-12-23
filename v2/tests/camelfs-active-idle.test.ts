@@ -68,6 +68,15 @@ describe("the idle window's bounds (lib/vm-idle.ts)", () => {
       assert.ok(maxVmIdleTimeoutS(size) * vmIdleUsdPerSecond(size) <= VM_IDLE_PERIOD_BUDGET_USD, size);
     }
   });
+  it("bounds explicit and funded idle windows at the custom size's cost", () => {
+    const size = { vcpu: 8, memoryMib: 24576, diskMb: 40000 };
+    assert.equal(vmIdleUsdPerSecond(size), 0.0000628);
+    assert.equal(maxVmIdleTimeoutS(size), 159);
+    assert.equal(normalizeVmIdleTimeout(159, size), 159);
+    assert.throws(() => normalizeVmIdleTimeout(160, size), /60 to 159 at custom:8:24576:40000/);
+    assert.equal(activeIdleTimeoutFor({}, 60, { vmTimeCounted: false }, { size }), 159);
+    assert.equal(activeIdleTimeoutFor({}, 60, { vmTimeCounted: true }, { size }), 60);
+  });
   it("validates an upsert's value and clamps a stored one", () => {
     assert.equal(normalizeVmIdleTimeout(null, "standard-2"), null);
     assert.equal(normalizeVmIdleTimeout(undefined, "standard-2"), null);

@@ -1,12 +1,15 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 )
 
 // agentValues is a full set of agent attribute values: those of api (in the API's shape), null for the rest.
@@ -164,6 +167,85 @@ func TestAgentStateSandbox(t *testing.T) {
 	prior["mcp_server_headers_wo"] = types.MapValueMust(types.MapType{ElemType: types.StringType}, map[string]attr.Value{})
 	if st = agentState(s, api, prior); !st["mcp_server_headers_wo"].IsNull() {
 		t.Fatalf("write-only value kept in state")
+	}
+}
+
+func TestCustomInstanceRoundTrip(t *testing.T) {
+	s := agentSchema()
+	for _, tc := range []struct {
+		vcpu, memory, disk float64
+		key                string
+	}{
+		{0.0625, 256, 2000, "custom:0.0625:256:2000"},
+		{8, 24576, 40000, "custom:8:24576:40000"},
+	} {
+		custom := map[string]any{"vcpu": tc.vcpu, "memoryMib": tc.memory, "diskMb": tc.disk}
+		sandbox := map[string]any{"instanceType": custom}
+		api := map[string]any{"id": "agt_1", "key": "a", "sandbox": sandbox}
+		for _, prior := range []values{nil, agentValues(api), agentValues(map[string]any{"key": "a"})} {
+			st := agentState(s, api, prior)
+			if strOf(st["effective_instance_type"]) != tc.key {
+				t.Fatalf("effective size = %v", st["effective_instance_type"])
+			}
+			sb := st["sandbox"].(basetypes.ObjectValue).Attributes()
+			if !sb["instance_type"].IsNull() || !known(sb["custom_instance_type"]) {
+				t.Fatalf("sandbox = %v", st["sandbox"])
+			}
+			if got := bodyJSON(t, agentBody(s, st, st))["sandbox"]; !reflect.DeepEqual(got, sandbox) {
+				t.Fatalf("agent upsert = %v", got)
+			}
+		}
+		def := configFromAPI(api, attrTypesOf(definitionSchema()), configFields, nil)
+		if got := bodyJSON(t, configToAPI(def, configFields))["sandbox"]; !reflect.DeepEqual(got, sandbox) {
+			t.Fatalf("definition upsert = %v", got)
+		}
+	}
+}
+
+func TestSandboxInstanceValidation(t *testing.T) {
+	server, err := testAccProviders["camelrun"]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for resource, id := range map[string]string{
+		"camelrun_agent": "key", "camelrun_session": "key", "camelrun_definition": "slug",
+	} {
+		for _, tc := range []struct {
+			sandbox string
+			valid   bool
+		}{
+			{`{}`, true},
+			{`{"instance_type":"standard-4"}`, true},
+			{`{"instance_type":"standard-5"}`, false},
+			{`{"custom_instance_type":{"vcpu":0.0625,"memory_mib":256,"disk_mb":2000}}`, true},
+			{`{"custom_instance_type":{"vcpu":8,"memory_mib":24576,"disk_mb":40000}}`, true},
+			{`{"instance_type":"standard-4","custom_instance_type":{"vcpu":8,"memory_mib":24576,"disk_mb":40000}}`, false},
+			{`{"custom_instance_type":{"vcpu":8,"memory_mib":24576}}`, false},
+			{`{"custom_instance_type":{"vcpu":0.0624,"memory_mib":256,"disk_mb":2000}}`, false},
+			{`{"custom_instance_type":{"vcpu":8.01,"memory_mib":24576,"disk_mb":40000}}`, false},
+			{`{"custom_instance_type":{"vcpu":1,"memory_mib":255,"disk_mb":2000}}`, false},
+			{`{"custom_instance_type":{"vcpu":8,"memory_mib":24577,"disk_mb":40000}}`, false},
+			{`{"custom_instance_type":{"vcpu":1,"memory_mib":256,"disk_mb":1999}}`, false},
+			{`{"custom_instance_type":{"vcpu":8,"memory_mib":24576,"disk_mb":40001}}`, false},
+		} {
+			raw := `{"` + id + `":"test","sandbox":` + tc.sandbox + `}`
+			resp, err := server.ValidateResourceConfig(context.Background(), &tfprotov6.ValidateResourceConfigRequest{
+				TypeName: resource,
+				Config:   &tfprotov6.DynamicValue{JSON: []byte(raw)},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var errors []string
+			for _, d := range resp.Diagnostics {
+				if d.Severity == tfprotov6.DiagnosticSeverityError {
+					errors = append(errors, d.Detail)
+				}
+			}
+			if tc.valid != (len(errors) == 0) {
+				t.Errorf("%s: %s want valid=%v, errors=%v", resource, raw, tc.valid, errors)
+			}
+		}
 	}
 }
 

@@ -47,6 +47,16 @@ function analyticsEngine(overrides: { status?: number } = {}) {
 
 const baseEnv = (extra: Partial<Env> = {}) => ({ CF_ANALYTICS_API_TOKEN: "cf-analytics-token", ...extra }) as unknown as Env;
 
+test("a fractional custom vCPU keeps its full size key in the speed breakdown", () => {
+  const { analytics, points } = collector();
+  const key = "custom:1.2345678901234567:24576:40000";
+  recordCamelRunAnalytics(analytics, {
+    event: "run_completed", tenantId: "tnt_1", agentId: "agt_1", runId: "run_1",
+    vmMsByInstanceType: { [key]: 100 },
+  });
+  assert.equal(points[0]!.blobs[15], key);
+});
+
 test("a run event appends the speed columns after the existing layout", () => {
   const { analytics, points } = collector();
   recordCamelRunAnalytics(analytics, {

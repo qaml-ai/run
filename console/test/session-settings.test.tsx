@@ -69,6 +69,27 @@ it("shows the saved allowlist beside the tool picker", async () => {
   expect(await screen.findByText(/allowlist limits the selected suites to read, camelrun.decide/)).toBeTruthy();
 });
 
+it("edits a saved custom size and asks before clearing an incompatible idle timeout", async () => {
+  const sandbox = { instanceType: { vcpu: 8, memoryMib: 8192, diskMb: 40000 }, idleTimeoutSeconds: 300, prewarm: "never" };
+  renderSettings({ id: "agt_1", sandbox });
+  const memory = await screen.findByLabelText<HTMLInputElement>("Memory (MiB)");
+  expect(memory.value).toBe("8192");
+  expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+  fireEvent.change(memory, { target: { value: "24576" } });
+  const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" });
+  expect(save.disabled).toBe(true);
+  fireEvent.click(screen.getByRole("checkbox", { name: /Use the default idle timeout.*159 seconds/ }));
+  expect(save.disabled).toBe(false);
+  fireEvent.click(save);
+  await waitFor(() => {
+    const put = vi.mocked(fetch).mock.calls.find(([path, init]) => path === "/console/v2/agents/support-triage" && init?.method === "PUT");
+    expect(put).toBeDefined();
+    expect(JSON.parse(String(put![1]?.body))).toEqual({
+      sandbox: { instanceType: { vcpu: 8, memoryMib: 24576, diskMb: 40000 }, idleTimeoutSeconds: null, prewarm: "never" },
+    });
+  });
+});
+
 describe("Settings › Details (O15)", () => {
   it("keeps the agent ID to copy and drops what the page already says: the name and the definition", async () => {
     renderSettings();

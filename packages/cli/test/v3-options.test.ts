@@ -10,7 +10,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { main } from "../src/cli.ts";
-import { parseV3, requestOptions } from "../src/v3-options.ts";
+import { optionHelp, parseV3, requestOptions } from "../src/v3-options.ts";
 
 describe("v3 command options", () => {
   it("patches session settings and clears tools without sending other settings", () => {
@@ -42,6 +42,19 @@ describe("v3 command options", () => {
     const tools = [{ name: "refund", requiresApproval: true, approvalSummary: "${{amount}} refund" }];
     for (const op of ["create_agent", "replace_agent", "update_agent", "create_session"] as const) {
       assert.deepEqual(requestOptions(op, parseV3(["--tools", JSON.stringify(tools)]).flags, []).body, { tools });
+    }
+  });
+
+  it("documents and forwards custom, named and default sandbox sizes without adding one", () => {
+    for (const op of ["create_agent", "replace_agent", "update_agent", "create_session", "update_session_config"] as const) {
+      assert.match(optionHelp(op).join("\n"), /instanceType.*vcpu.*memoryMib.*diskMb/);
+      for (const instanceType of [{ vcpu: 8, memoryMib: 24576, diskMb: 40000 }, "standard-4", null]) {
+        const sandbox = { instanceType };
+        const { flags } = parseV3(["--sandbox", JSON.stringify(sandbox)]);
+        assert.deepEqual(requestOptions(op, flags, []).body, { sandbox });
+      }
+      assert.deepEqual(requestOptions(op, parseV3(["--sandbox", "null"]).flags, []).body, { sandbox: null });
+      assert.deepEqual(requestOptions(op, parseV3([]).flags, []).body, {});
     }
   });
 
@@ -227,6 +240,16 @@ describe("v3 CLI and HTTP", () => {
       const failed = await copy(code);
       assert.notEqual(failed.code, 0);
       assert.match(failed.err, new RegExp(code));
+    }
+  });
+
+  it("sends only the requested sandbox in a session PATCH", async () => {
+    for (const sandbox of [{ instanceType: { vcpu: 8, memoryMib: 24576, diskMb: 40000 } }, null]) {
+      const result = await cli(["sessions", "config", "build", "--sandbox", JSON.stringify(sandbox)]);
+      assert.equal(result.code, 0, result.err);
+      assert.equal(requests.at(-1)?.method, "PATCH");
+      assert.equal(requests.at(-1)?.path, "/v3/sessions/build/config");
+      assert.deepEqual(requests.at(-1)?.body, { sandbox });
     }
   });
 

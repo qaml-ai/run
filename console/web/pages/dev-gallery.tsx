@@ -9,6 +9,7 @@ import { LineLabel } from "@/components/charts";
 import { CodeBlock, ConfirmButton, EmptyState, ErrorAlert, Stats } from "@/components/common";
 import { DocsLink, InfoTip } from "@/components/info-tip";
 import { ModelCombobox } from "@/components/model-combobox";
+import { SandboxSize } from "@/components/sandbox-size";
 import { DefinitionCombobox, type DefinitionOption } from "@/components/definition-combobox";
 import { IntegrationsHeader } from "@/components/console-nav";
 import { DetailHeader, LinkTabs, PageHeader, TabIntro } from "@/components/page-header";
@@ -47,6 +48,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { BuiltinSuite, Model } from "@/lib/api";
 import { formatTokens, formatUsd, formatUsdPrecise } from "@/lib/format";
+import type { SizeDraft } from "@/lib/sandbox-size";
 import { STATUS, agentStatus, planLabel, runStatus } from "@/lib/status";
 import { cn, lazyNamed, PIXEL_STYLE } from "@/lib/utils";
 
@@ -257,6 +259,7 @@ const ANSWER_OPTIONS: DefinitionOption[] = [
 ];
 
 function FieldSection() {
+  const [sizeDraft, setSizeDraft] = useState<SizeDraft>();
   const [model, setModel] = useState("anthropic/claude-sonnet-4-5");
   const [empty, setEmpty] = useState("");
   const [required, setRequired] = useState("openai/gpt-5");
@@ -321,6 +324,7 @@ function FieldSection() {
             <Input id="g-reply" className="font-mono" placeholder="https://example.com/replies" />
             <p className="text-muted-foreground text-xs/4">Without one, read the reply from the response.</p>
           </div>
+          <SandboxSize draft={sizeDraft} onChange={setSizeDraft} />
           <Advanced contents="repository, model key set" className="border-t pt-4">
             <div className="grid gap-2">
               <Label htmlFor="g-adv-keyset" optional>Model key set</Label>

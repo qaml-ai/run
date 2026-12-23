@@ -373,6 +373,7 @@ describe("AgentDetailPage", () => {
       ...definition("support"),
       config: {
         model, instructions: "\n  Help customers.  \nEscalate urgent cases.",
+        sandbox: { instanceType: { vcpu: 8, memoryMib: 24576, diskMb: 40000 } },
         tools: [{ name: "lookup" }], mcpServers: [{ name: "tickets", url: "https://example.org/mcp" }],
         builtins: ["files", "history", "web_search"],
       },
@@ -388,6 +389,7 @@ describe("AgentDetailPage", () => {
     expect(screen.getByText("gpt-5-mini", { selector: "code" })).toBeTruthy();
     expect(screen.queryByText(model)).toBeNull();
     expect(screen.getByText("“Help customers.”")).toBeTruthy();
+    expect(screen.getByText(/8 vCPU · 24576 MiB · 40000 MB · \$0\.0002228 per second/)).toBeTruthy();
     expect(screen.queryByText(/Escalate/)).toBeNull();
   });
 

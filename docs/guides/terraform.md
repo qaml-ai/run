@@ -298,6 +298,8 @@ resource "camelrun_session" "support" {
   }
   headers_wo_version = 1 # change it to send new header values
 
+  # For a larger, higher-cost VM use custom_instance_type in place of instance_type.
+  # sandbox = { custom_instance_type = { vcpu = 8, memory_mib = 24576, disk_mb = 40000 } }
   sandbox = { instance_type = "standard-2" }
 }
 

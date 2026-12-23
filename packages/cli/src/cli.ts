@@ -31,7 +31,9 @@ Agents (an agent is its key or its id, agt_…)
   agents list
   agents get <agent>
   agents upsert <key> [--model m] [--instructions text] [--builtins a,b] [--config file.json]
-      [--prompt text]              Create or update the agent and optionally start a run
+      [--sandbox JSON] [--prompt text]  Create or update the agent and optionally start a run
+      --sandbox '{"instanceType":{"vcpu":8,"memoryMib":24576,"diskMb":40000}}'
+                                   Replaces the whole sandbox. Larger sizes cost more per command second.
   agents delete <agent> --yes      Delete it with its history and files
   run <agent> <prompt…> [--no-wait] [--steer] [--idempotency-key k] [--max-steps n]
       [--spend-limit <usd|none|unlimited>] [--max-output-tokens <n|none|unlimited>]
@@ -97,6 +99,7 @@ const OPTIONS = {
   "api-key": { type: "string" }, url: { type: "string" }, yes: { type: "boolean", short: "y" },
   all: { type: "boolean" }, provider: { type: "string" },
   model: { type: "string" }, instructions: { type: "string" }, builtins: { type: "string" }, config: { type: "string" }, prompt: { type: "string" },
+  sandbox: { type: "string" },
   "no-wait": { type: "boolean" }, steer: { type: "boolean" }, "idempotency-key": { type: "string" },
   traceparent: { type: "string" }, agent: { type: "string" }, endpoint: { type: "string" }, "headers-stdin": { type: "boolean" },
   "max-output-tokens": { type: "string" }, "max-turn-output-tokens": { type: "string" },
@@ -190,6 +193,7 @@ async function v2Command(argv: string[], io: Io): Promise<number> {
   const [command, ...args] = positionals;
   if (!command || flags.help || command === "help") { io.out(HELP); return 0; }
   const upsert = command === "agents" && args[0] === "upsert";
+  if (flags.sandbox !== undefined && !upsert) throw new UsageError("--sandbox requires agents upsert");
   if (flags.prompt !== undefined && !upsert) throw new UsageError("--prompt requires agents upsert");
   const startsRun = upsert || command === "run" || command === "stream" || (command === "task" && args[0] === "start");
   if (flags.traceparent !== undefined && !startsRun) {
@@ -313,8 +317,12 @@ async function agents(args: string[], flags: Flags, api: () => CamelRun, print: 
       return 0;
     }
     case "upsert": {
-      if (!target) throw new UsageError("Usage: camelrun agents upsert <key> [--model m] [--instructions text] [--builtins a,b] [--config file.json] [--prompt text]");
+      if (!target) throw new UsageError("Usage: camelrun agents upsert <key> [--model m] [--instructions text] [--builtins a,b] [--config file.json] [--sandbox JSON] [--prompt text]");
       const config: AgentConfig & { prompt?: string } = flags.config ? JSON.parse(readFileSync(flags.config, "utf8")) : {};
+      if (flags.sandbox !== undefined) {
+        try { config.sandbox = JSON.parse(flags.sandbox); }
+        catch { throw new UsageError("Invalid JSON for --sandbox"); }
+      }
       if (flags.prompt !== undefined) config.prompt = flags.prompt;
       if (flags.model) config.model = flags.model;
       if (flags.instructions !== undefined) config.instructions = flags.instructions;

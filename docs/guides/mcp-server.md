@@ -306,6 +306,7 @@ Connect to the tenant Hosted MCP server at `/mcp` or `/v2/mcp` with an API key (
   - Set `webProviders` on create, upsert, start or configure. Read it with `get_agent`. The agent order overrides
     the account order. Disabling web tools at either level turns off `web_search`, `web_fetch`, `web_extract`
     and `web_screenshot`. See [Web providers](tools.md#web-providers).
+  - For a [custom sandbox size](../operations/sandbox.md#workspace-size), pass `"sandbox":{"instanceType":{"vcpu":8,"memoryMib":24576,"diskMb":40000}}` to `create_agent`, `upsert_agent`, `start_agent`, `configure_agent` or `upsert_definition`. This example requests the maximum at $0.0002228 per command second. A sandbox update replaces the whole field, including environment settings.
   - `create_agent` accepts the same `browser` setting as `upsert_agent`, `start_agent` and `configure_agent`, for example `{"provider":"browser-use","timeoutMinutes":45}`. See [browser providers](browser.md).
   - `upsert_agent` and `start_agent` accept the full configuration field set of `PUT /v2/agents/:key`, `definition` inheritance, `ifNoneMatch: "*"` (`412 agent_exists`), and `githubRepos[].credential` without exposing `agentToken`.
   - `configure_agent` patches any configuration field (including `githubRepos`, `sandbox`, `network`, stores, and `verify`) or performs idle compare-and-swap updates via `expectedModel` / `expectedSpendLimitUsd`, returning the same redacted view as `GET /v2/agents/:idOrKey` (`get_agent`).

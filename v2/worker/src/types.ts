@@ -647,7 +647,7 @@ export interface AgentConfig {
   workflowRoster?: DelegateRoster;
   /**
    * The workspace VM's instance type (`sandbox.instanceType` on the API, lib/vm-size.ts). Absent: the deployment's
-   * default (`CAMELFS_CONTAINER_INSTANCE`, `standard-1`), which is never stored.
+   * default (`CAMELFS_CONTAINER_INSTANCE`, normally `standard-2`), which is never stored.
    */
   instanceType?: VmSize;
   /**
@@ -804,8 +804,8 @@ export interface RunUsage {
    * with no margin (lib/vm-size.ts). Absent on runs from before per-size prices and on runs with no VM time.
    */
   vmUsd?: number;
-  /** `vmMs` by the instance type the VM ran at (`standard-1`...): the effective size of the run's VM time. */
-  vmMsByInstanceType?: Partial<Record<VmSize, number>>;
+  /** `vmMs` grouped by effective size, a named type or `custom:<vcpu>:<memoryMib>:<diskMb>`. */
+  vmMsByInstanceType?: Partial<Record<string, number>>;
   /**
    * Time the run's commands waited before running: for the agent's sandbox environment to finish building
    * (`environmentWaitMs`), and for VMs to boot (`vmBootMs`, from the environment's snapshot when it has one). Neither is

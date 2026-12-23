@@ -2,9 +2,9 @@
  * Sandbox instance types: the size of an agent's workspace VM (`sandbox.instanceType` on the API,
  * `AgentConfig.instanceType` stored), and what VM time costs at each size.
  *
- * A size is a Cloudflare Containers named instance type, passed to `ctx.container.start({ instance })` when the VM's
+ * A size is a Cloudflare Containers name or an explicit {vcpu, memoryMib, diskMb} (V2-L91), passed to `ctx.container.start({ instance })` when the VM's
  * container starts. Every camelRun container class uses the `durable_object` scheduling policy, under which the
- * instance type is chosen per start (developers.cloudflare.com/containers/platform/limits, 2026-11-30), so one
+ * instance type is chosen per start (developers.cloudflare.com/containers/platform/limits, 2026-12-21), so one
  * container class and one image serve every size: no class, binding or migration per size.
  *
  * | instance type | vCPU | memory | disk  |
@@ -21,7 +21,7 @@
  *
  * The default is the deployment's `CAMELFS_CONTAINER_INSTANCE` (`standard-2` in production, and when unset). An agent
  * that names no size, or names the default, stores none and follows the deployment's default. The lineage DO resolves
- * it when a VM boots and binds the container to it by name (the VM row's `size_key` always names the size, and an
+ * it when a VM boots and binds the container to it by size key (the VM row's `size_key` always names the size, and an
  * exec reports it as `instanceType`, which is what VM time is billed at), so a VM booted at an earlier default is
  * replaced, never reused as the new one. Another size than the default is a sandbox policy (lib/sandbox-policy.ts):
  * the agent's object, the lineage DO and the container DO confirm it, and a VM that cannot is refused
@@ -37,67 +37,32 @@
  */
 import { ApiError, type Env } from "../types.ts";
 
-export const VM_SIZES = ["standard-1", "standard-2", "standard-3", "standard-4"] as const;
-export type VmSize = (typeof VM_SIZES)[number];
+import { CUSTOM_VM_LIMITS, DEFAULT_VM_SIZE, isVmSize, VM_SIZES, vmSizeKey, type NamedVmSize, type VmSize } from "../../../shared/vm-size.ts";
 
-/** The size VMs start at when an agent names none, unless the deployment's `CAMELFS_CONTAINER_INSTANCE` says otherwise. */
-export const DEFAULT_VM_SIZE: VmSize = "standard-2";
+export * from "../../../shared/vm-size.ts";
 
-export interface VmInstanceSpec {
-  /** Provisioned vCPU. */
-  vcpu: number;
-  memoryGib: number;
-  diskGb: number;
+export function invalidInstanceType(field: string): ApiError {
+  const { vcpu, memoryMib, diskMb } = CUSTOM_VM_LIMITS;
+  return new ApiError(400, "invalid_instance_type",
+    `\`${field}\` must be one of ${VM_SIZES.join(", ")}, null for the default, or a custom object with ` +
+    `vcpu (${vcpu.minimum}–${vcpu.maximum}), memoryMib (integer ${memoryMib.minimum}–${memoryMib.maximum}) ` +
+    `and diskMb (integer ${diskMb.minimum}–${diskMb.maximum})`);
 }
 
-/** Cloudflare's named instance types (developers.cloudflare.com/containers/platform/limits, updated 2026-11-30). */
-export const VM_SIZE_SPECS: Record<VmSize, VmInstanceSpec> = {
-  "standard-1": { vcpu: 0.5, memoryGib: 4, diskGb: 8 },
-  "standard-2": { vcpu: 1, memoryGib: 6, diskGb: 12 },
-  "standard-3": { vcpu: 2, memoryGib: 8, diskGb: 16 },
-  "standard-4": { vcpu: 4, memoryGib: 12, diskGb: 20 },
-};
-
-/**
- * Cloudflare Containers' published rates on the Workers Paid plan (developers.cloudflare.com/containers/platform/pricing,
- * page modified 2026-11-13), USD:
- * - vCPU $0.000020 per vCPU-second, billed on **active** use;
- * - memory $0.0000025 per GiB-second, billed on provisioned memory;
- * - disk $0.00000007 per GB-second, billed on provisioned disk;
- * - no per-container or per-instance fee.
- * The monthly included amounts (375 vCPU-minutes, 25 GiB-hours, 200 GB-hours) are camelRun's account's, not passed on.
- */
-export const CF_CONTAINER_RATES = {
-  vcpuSecondUsd: 0.00002,
-  memoryGibSecondUsd: 0.0000025,
-  diskGbSecondUsd: 0.00000007,
-  pricingPageDate: "2026-11-13",
-} as const;
-
-/**
- * VM time for one second at `size`, USD: Cloudflare's cost with no margin,
- *
- *   vcpu × $0.000020 + memoryGib × $0.0000025 + diskGb × $0.00000007
- *
- * CPU is priced at the **provisioned** vCPU. Cloudflare bills vCPU only while it is in use, and camelRun sees a
- * command's wall time, not its CPU time, so this rate is an upper bound on Cloudflare's cost for that second (a command
- * that waits on the network costs Cloudflare less). Rounded to 12 decimals to drop float noise: standard-1 is
- * $0.00002056, standard-2 $0.00003584, standard-3 $0.00006112, standard-4 $0.0001114.
- */
-export function vmUsdPerSecond(size: VmSize): number {
-  const spec = VM_SIZE_SPECS[size];
-  const r = CF_CONTAINER_RATES;
-  return Number((spec.vcpu * r.vcpuSecondUsd + spec.memoryGib * r.memoryGibSecondUsd + spec.diskGb * r.diskGbSecondUsd).toFixed(12));
+/** Decode the effective size persisted by the lineage. Pre-size rows have no key. */
+export function vmSizeFromKey(key: string | undefined): VmSize | undefined {
+  if (!key) return undefined;
+  if (isVmSize(key)) return key;
+  const [, cpu, memory, disk] = key.split(":");
+  const size = { vcpu: Number(cpu), memoryMib: Number(memory), diskMb: Number(disk) };
+  if (!isVmSize(size) || vmSizeKey(size) !== key) throw invalidInstanceType("size_key");
+  return size;
 }
 
-export function isVmSize(v: unknown): v is VmSize {
-  return typeof v === "string" && (VM_SIZES as readonly string[]).includes(v);
-}
-
-/** The deployment's default size (`CAMELFS_CONTAINER_INSTANCE`, else `standard-1`); another value is a config error. */
-export function deploymentVmSize(env: Pick<Env, "CAMELFS_CONTAINER_INSTANCE">): VmSize {
+/** The deployment's default size (`CAMELFS_CONTAINER_INSTANCE`, else `standard-2`); another value is a config error. */
+export function deploymentVmSize(env: Pick<Env, "CAMELFS_CONTAINER_INSTANCE">): NamedVmSize {
   const v = env.CAMELFS_CONTAINER_INSTANCE || DEFAULT_VM_SIZE;
-  if (!isVmSize(v)) {
+  if (typeof v !== "string" || !isVmSize(v)) {
     throw new ApiError(500, "instance_type_misconfigured", `CAMELFS_CONTAINER_INSTANCE '${v}' is not one of ${VM_SIZES.join(", ")}`);
   }
   return v;
@@ -109,7 +74,7 @@ export function effectiveVmSize(size: VmSize | null | undefined, env: Pick<Env, 
 }
 
 /**
- * Validates `sandbox.instanceType` on an agent upsert: one of `VM_SIZES`, or null/absent for the deployment's default.
+ * Validates `sandbox.instanceType` on an agent upsert: a name, custom resources, or null/absent for the deployment's default.
  * The default itself is stored as null (it needs no policy), and any other size is `501` where sizes are off.
  */
 export function normalizeInstanceType(
@@ -119,7 +84,7 @@ export function normalizeInstanceType(
 ): VmSize | null {
   if (raw === null || raw === undefined) return null;
   if (!isVmSize(raw)) {
-    throw new ApiError(400, "invalid_instance_type", `\`${field}\` must be one of ${VM_SIZES.join(", ")}, or null for the default (${deploymentVmSize(env)})`);
+    throw invalidInstanceType(field);
   }
   if (raw === deploymentVmSize(env)) return null;
   assertVmSizesSupported(env);
@@ -146,11 +111,6 @@ export function assertVmSizesSupported(env: SizesEnv): void {
       "This camelRun deployment runs every workspace VM at its one instance type (choosing another needs Cloudflare Containers with CAMELFS_VM_SIZES=on)",
     );
   }
-}
-
-/** The policy key of a stored size ("" for none: the deployment's default). */
-export function vmSizeKey(size: VmSize | null | undefined): string {
-  return size ?? "";
 }
 
 /** What `ctx.container.start({ instance })` gets: the VM's own size, else the deployment's. */

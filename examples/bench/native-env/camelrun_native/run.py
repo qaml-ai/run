@@ -58,6 +58,7 @@ def main() -> int:
     ap.add_argument("--spend", type=float, default=1.0, help="run spend limit, USD (agent mode)")
     ap.add_argument("--max-steps", type=int, default=150)
     ap.add_argument("--wall-timeout", type=float, help="agent mode: seconds from run start before the run is cancelled (default: task.toml [agent].timeout_sec)")
+    ap.add_argument("--custom-size", action="store_true", help="allow higher VM charges to meet task CPU, memory and disk requests")
     ap.add_argument("--keep", action="store_true", help="keep the agent and repo")
     ap.add_argument("--hoist-oracle-apt", action="store_true", help="oracle mode: install the apt packages solve.sh installs into the environment")
     ap.add_argument("--root-users", action="store_true", help="deprecated, no effect: every sandbox VM runs as root of its user namespace")
@@ -67,7 +68,8 @@ def main() -> int:
     task_dir = a.task.resolve()
     if a.wall_timeout is None:
         a.wall_timeout = float(tomllib.loads((task_dir / "task.toml").read_text()).get("agent", {}).get("timeout_sec", 28800))
-    plan = bridge.plan_task(task_dir, hoist_oracle_apt=a.hoist_oracle_apt or a.mode == "oracle", root_users=a.root_users)
+    plan = bridge.plan_task(task_dir, hoist_oracle_apt=a.hoist_oracle_apt or a.mode == "oracle", root_users=a.root_users,
+                            custom_size=a.custom_size)
     OUT.mkdir(parents=True, exist_ok=True)
     result: dict = {"task": plan.task, "mode": a.mode, "root_users": a.root_users, "instance": plan.instance, "notes": plan.notes, "unsupported": plan.unsupported,
                     "sandbox_summary": {"packages": plan.sandbox["packages"], "setup_steps": len(plan.sandbox["setup"]), "env_keys": sorted(plan.sandbox["env"])},

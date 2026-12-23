@@ -13,7 +13,7 @@ import { normalizeNetworkPolicy, type NetworkPolicy } from "./network-policy.ts"
 import { normalizeSandboxEnvironment, sandboxBuildSpec, type SandboxEnvironment } from "./sandbox-env.ts";
 import { normalizeVmIdleTimeout } from "./vm-idle.ts";
 import { normalizeVmPrewarm, type VmPrewarmMode } from "./vm-prewarm.ts";
-import { effectiveVmSize, isVmSize, normalizeInstanceType, VM_SIZES, type VmSize } from "./vm-size.ts";
+import { effectiveVmSize, isVmSize, normalizeInstanceType, invalidInstanceType, type VmSize } from "./vm-size.ts";
 import { combineWebTools, normalizeWebTools, type WebToolsPolicy } from "./web-tool-policy.ts";
 import { normalizeWorkspaceAccess, type WorkspaceAccess } from "./workspace-access.ts";
 
@@ -82,7 +82,7 @@ export function splitSandboxInput(
   }
   const { instanceType, idleTimeoutSeconds, prewarm, ...environment } = raw as Record<string, unknown>;
   if (instanceType !== undefined && instanceType !== null && !isVmSize(instanceType)) {
-    throw new ApiError(400, "invalid_instance_type", `\`${field}.instanceType\` must be one of ${VM_SIZES.join(", ")}, or null for the default`);
+    throw invalidInstanceType(`${field}.instanceType`);
   }
   const normalizedPrewarm = normalizeVmPrewarm(prewarm, `${field}.prewarm`);
   return {

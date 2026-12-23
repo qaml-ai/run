@@ -1,5 +1,6 @@
 import "./use-v2-client";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { SessionsListPage } from "../web/pages/sessions/list";
 
@@ -69,6 +70,29 @@ it("creates a free name after a 404 and opens the returned agent id", async () =
   expect(requests).toEqual(["GET /console/v2/agents/new-bot", "PUT /console/v2/agents/new-bot"]);
 });
 
+it("only submits a complete custom size, with binary MiB for memory and decimal MB for disk", async () => {
+  const { create, requests } = await openNewAgent("large", json({ error: { code: "agent_not_found" } }, 404));
+  const picker = screen.getByLabelText("Sandbox size");
+  expect(picker.textContent).toContain("Deployment default");
+  await userEvent.click(picker);
+  expect(await screen.findByRole("option", { name: /standard-4 · 4 vCPU · 12 GiB · 20 GB/ })).toBeTruthy();
+  await userEvent.click(await screen.findByRole("option", { name: "Custom" }));
+  const change = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  change("vCPU", "8");
+  change("Memory (MiB)", "24576");
+  change("Disk (MB)", "40001");
+  expect(create.disabled).toBe(true);
+  expect(screen.getByLabelText("Disk (MB)").getAttribute("aria-invalid")).toBe("true");
+  fireEvent.submit(create.form!);
+  expect(requests).toEqual([]);
+  change("Disk (MB)", "40000");
+  expect(screen.getByText(/^\$0\.0002228 per second/)).toBeTruthy();
+  fireEvent.click(create);
+  await waitFor(() => expect(location.pathname).toBe("/console/sessions/agt_new"));
+  const put = vi.mocked(fetch).mock.calls.find(([path, init]) => path === "/console/v2/agents/large" && init?.method === "PUT");
+  expect(JSON.parse(String(put?.[1]?.body)).sandbox).toEqual({ instanceType: { vcpu: 8, memoryMib: 24576, diskMb: 40000 } });
+});
+
 it("starts on the account default, names its model, and sends no model so the agent follows it", async () => {
   const lookup = json({ error: { code: "agent_not_found", message: "Agent 'new-bot' not found" } }, 404);
   const { create } = await openNewAgent("new-bot", lookup);
@@ -79,7 +103,9 @@ it("starts on the account default, names its model, and sends no model so the ag
   fireEvent.click(create);
   await waitFor(() => expect(location.pathname).toBe("/console/sessions/agt_new"));
   const put = vi.mocked(fetch).mock.calls.find(([path, init]) => path === "/console/v2/agents/new-bot" && init?.method === "PUT");
-  expect(JSON.parse(String(put?.[1]?.body))).not.toHaveProperty("model");
+  const body = JSON.parse(String(put?.[1]?.body));
+  expect(body).not.toHaveProperty("model");
+  expect(body).not.toHaveProperty("sandbox");
 });
 
 it("shows a failed lookup and allows a retry without sending a PUT", async () => {

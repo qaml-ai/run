@@ -252,6 +252,10 @@ it("translates session filters, failure details, history and the last run", asyn
   last("sessions/ticket%2F1");
   reply({ ...detail, agent: null, state: "deleting", lastRun: null });
   expect(await getSession("ticket/1")).toMatchObject({ agent: null, state: undefined, lastRun: null });
+  const sandbox = { instanceType: { vcpu: 8, memoryMib: 24576, diskMb: 40000 } };
+  const vmMsByInstanceType = { "custom:8:24576:40000": 42 };
+  reply({ ...detail, sandbox, lastRun: { ...detail.lastRun, usage: { ...detail.lastRun.usage, vmMsByInstanceType } } } satisfies Wire.SessionView);
+  expect(await getSession("ticket/1")).toMatchObject({ sandbox, lastRun: { usage: { vmMsByInstanceType } } });
 });
 
 it("shares the shell index and its account counts across session subscribers", async () => {

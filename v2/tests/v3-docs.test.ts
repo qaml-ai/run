@@ -97,6 +97,27 @@ test("v3 OpenAPI distinguishes session creation, session runs and stateless runs
   assert.deepEqual(replay.oneOf, [{ required: ["turn"] }, { required: ["atSeq"] }]);
 });
 
+test("v3 agent and session schemas expose bounded custom Cloudflare sizes and the effective size", () => {
+  const { paths, components: { schemas } } = JSON.parse(openapi);
+  const ref = { $ref: "#/components/schemas/SandboxInstanceType" };
+  const session = paths["/v3/sessions"].post.requestBody.content["application/json"].schema.properties;
+  const patch = paths["/v3/sessions/{session}/config"].patch.requestBody.content["application/json"].schema.properties;
+  for (const config of [session, patch, schemas.AgentConfig.properties]) {
+    assert.deepEqual(config.sandbox.properties.instanceType.oneOf, [ref, { type: "null" }]);
+  }
+  assert.deepEqual(schemas.Session.properties.sandbox.properties.instanceType, ref);
+  const [named, custom] = schemas.SandboxInstanceType.oneOf;
+  assert.deepEqual(named.enum, ["standard-1", "standard-2", "standard-3", "standard-4"]);
+  assert.equal(custom.type, "object");
+  assert.equal(custom.additionalProperties, false);
+  assert.deepEqual(custom.required, ["vcpu", "memoryMib", "diskMb"]);
+  assert.deepEqual(custom.properties, {
+    vcpu: { type: "number", minimum: 0.0625, maximum: 8 },
+    memoryMib: { type: "integer", minimum: 256, maximum: 24576 },
+    diskMb: { type: "integer", minimum: 2000, maximum: 40000 },
+  });
+});
+
 test("v3 agent writes and reads share defaults and exclude session-only inputs", () => {
   const { paths, components: { schemas } } = JSON.parse(openapi);
   const session = paths["/v3/sessions"].post.requestBody.content["application/json"].schema.properties;

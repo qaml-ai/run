@@ -86,6 +86,27 @@ keeps the ID, slug, defaults and config revision (`updatedAt`). `PUT` replaces t
 keeps its sessions and their original agent ID. Recreating the slug gives the new
 agent a different ID.
 
+### Sandbox size
+
+Set `sandbox.instanceType` on an agent or session. Hosted MCP accepts the same object in
+`create_agent`, `update_agent`, `replace_agent`, `create_session` and `update_session_config`.
+For example, this agent requests the maximum size for future sessions.
+
+```sh
+camelrun v3 agents create --slug builder --sandbox '{"instanceType":{"vcpu":8,"memoryMib":24576,"diskMb":40000}}'
+```
+
+You can choose `standard-1` through `standard-4`, use `null` for the deployment default,
+or supply all three custom fields. `vcpu` ranges from 0.0625 to 8, `memoryMib` from 256 to
+24576 and `diskMb` from 2000 to 40000. Use whole MiB for memory and whole MB for disk.
+A `sandbox` update replaces that entire field, so include any environment settings you want to keep.
+Changing an agent leaves existing sessions alone. An explicit size change on a session
+takes effect at the next workspace command.
+
+The hosted default stays at `standard-2` (1 vCPU, 6 GiB, 12 GB) at $0.00003584 per command
+second. The maximum costs $0.0002228 per command second and permits up to 159 idle seconds.
+See [sandbox sizing and prices](../operations/sandbox.md#workspace-size).
+
 ### Copy an agent with its secrets
 
 Submit the redacted `config` from a read and specify the source agent ID or slug in
@@ -139,8 +160,9 @@ conversation history and agent defaults intact. An unknown ID or key returns
 and `credential:write`, as for v2 PUT. Session tokens cannot change settings.
 
 Supply at least one of `instructions` (alias `systemPrompt`), `tools`, `mcpServers`,
-`builtins`, `builtinTools`, `skills` or `approvalRequired`. Omitted fields stay
-unchanged. Each array replaces the entire list. Send `[]` to remove all custom
+`builtins`, `builtinTools`, `skills`, `approvalRequired` or [`sandbox`](#sandbox-size).
+Omitted fields stay unchanged. Each array replaces the entire list. Set `sandbox` to
+`null` to clear its environment and return to the default size. Send `[]` to remove all custom
 tools or MCP servers, or `builtinTools: null` to restore the default allowlist.
 For custom tools and MCP servers, a masked header (`***`) keeps its saved value
 when the name, URL origin and header name match. A masked URL must match the

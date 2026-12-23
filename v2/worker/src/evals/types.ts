@@ -166,7 +166,7 @@ export interface EvalVariantConfig {
   webTools?: unknown;
   webProviders?: unknown;
   sandbox?: unknown;
-  instanceType?: string;
+  instanceType?: import("../../../shared/vm-size.ts").VmSize;
   keyScope?: string | null;
   language?: string | null;
   browser?: unknown;

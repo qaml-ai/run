@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isUpdatingCode } from "../../../v2/shared/updating";
+import type { VmSize } from "../../../v2/shared/vm-size";
 import { accountSignal, pendingAccountCheck, sessionChanged } from "./account-session";
 import { withUpdateRetry, waitingForUpdate } from "./updating";
 
@@ -443,6 +444,8 @@ export interface RunRecord {
   error: { code: string; message: string } | null;
 }
 
+export type SandboxConfig = Record<string, unknown> & { instanceType?: VmSize | null; idleTimeoutSeconds?: number | null };
+
 export interface AgentDetail {
   runLimits?: RunLimitsConfig | null;
   id: string;
@@ -465,8 +468,8 @@ export interface AgentDetail {
   network?: NetworkPolicy;
   /** Read-only parts of the workspace (absent: writable). */
   workspace?: WorkspaceAccess;
-  /** Packages and setup the sandbox is built with (absent: the bare image). */
-  sandbox?: Record<string, unknown>;
+  /** Effective size, packages and setup for this session's workspace. */
+  sandbox?: SandboxConfig;
   /** Skills the agent can load, by slug (`/v2/skills`). */
   skills?: string[];
   queue: { mode: "each" | "batch"; windowMs: number };
@@ -545,7 +548,7 @@ export interface DefinitionConfig {
   approvalRequired?: string[];
   network?: NetworkPolicy | null;
   workspace?: WorkspaceAccess | null;
-  sandbox?: Record<string, unknown> | null;
+  sandbox?: SandboxConfig | null;
   skills?: string[];
   mcpServers?: McpServerSpec[];
   credentials?: CredentialAttachment[] | null;

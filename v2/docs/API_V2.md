@@ -417,8 +417,8 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
   - The writable layer of a running sandbox is on its container's disk and empties only when the sandbox stops:
     files written into a live sandbox (by commands or by writes naming its holder) take room there. It shares the
     disk with the image, `/tmp`, package caches and the environment's layers, so it holds what is free of 8 GB
-    (`standard-1`), 12 GB (`standard-2`, the default), 16 GB (`standard-3`) or 20 GB (`standard-4`) once those have
-    taken theirs, less 576 MiB the sandbox holds so that a full workspace can still be checkpointed
+    (`standard-1`), 12 GB (`standard-2`, the default), 16 GB (`standard-3`), 20 GB (`standard-4`) or the
+    custom disk (up to 40 GB) once those have taken theirs, less 576 MiB the sandbox holds so that a full workspace can still be checkpointed
     (`df -h /workspace` shows it), not 512 MiB. Past it a write fails with `no space left on device`
     (`apply_ops_failed` for a write naming the holder). Where the disk cannot hold an overlay layer (a data directory
     not on ext4, xfs or btrfs, or with under 1.5 GiB free), and in a daemon shared by several VMs (not
@@ -977,7 +977,12 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     Cloudflare Containers answers `501 services_unsupported`.
   - `sandbox.instanceType` sizes the agent's VM: `standard-2` (the default: 1 vCPU, 6 GiB memory, 12 GB disk),
     `standard-1` (the cheaper option: 1/2 vCPU, 4 GiB, 8 GB), `standard-3` (2 vCPU, 8 GiB, 16 GB) or `standard-4` (4 vCPU, 12 GiB, 20 GB),
-    Cloudflare Containers' instance types. It may stand alone (`sandbox: { instanceType: "standard-2" }`, the bare
+    or a custom [Cloudflare Container size](https://developers.cloudflare.com/containers/platform/limits/).
+    For example, the maximum is `{"sandbox":{"instanceType":{"vcpu":8,"memoryMib":24576,"diskMb":40000}}}`.
+    Supply all three fields and no others. `vcpu` accepts numbers from 0.0625 to 8. `memoryMib` accepts whole MiB
+    from 256 to 24576 (24 GiB). `diskMb` accepts whole MB from 2000 to 40000 (40 GB). The image must fit on that
+    disk. Leave room for the workspace, packages and daemon. A very small VM can run out of memory or disk.
+    The named `lite` and `basic` tiers remain unavailable. The size may stand alone (`sandbox: { instanceType: "standard-2" }`, the bare
     image) or with an environment, whose one snapshot serves every size. `sandbox` is replaced as a whole: one without
     `instanceType` returns to the default, `null` clears both, and an upsert without `sandbox` keeps both. Any other
     value is `400 invalid_instance_type`. A deployment that cannot choose a size (a local or self-hosted daemon, or
@@ -991,12 +996,15 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     a command already running finishes at the old size. Delegated children inherit their parent's size by default. VM time is
     billed per command at the size's Cloudflare cost with no margin (`docs/pricing.md`): per second $0.00002056 at
     `standard-1`, $0.00003584 at `standard-2`, $0.00006112 at `standard-3`, $0.0001114 at `standard-4`. Run usage
-    itemizes it as `vmUsd` and `vmMsByInstanceType`.
+    itemizes it as `vmUsd` and `vmMsByInstanceType`. Custom sizes use the same rates, up to $0.0002228 per
+    second, with milliseconds grouped by `custom:<vcpu>:<memoryMib>:<diskMb>` (for example `custom:8:24576:40000`).
+    Use the resource object when configuring a VM. The usage key is for reporting only.
   - `sandbox.idleTimeoutSeconds` is how long the agent's VM stays up after its last command, in whole seconds: from 60
     to 540 at `standard-1` and `standard-2`, to 473 at `standard-3` and to 318 at `standard-4` (an idle period costs
     camelRun at most a cent at the VM's size; `v2/worker/src/lib/vm-idle.ts`). Absent, the account's default applies:
     60 s for new and unfunded accounts (`CAMELFS_VM_IDLE_TIMEOUT_S`), 300 s for funded, staff and operator accounts
-    (`CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S`). A command within the window finds the VM running, with its processes and
+    (`CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S`). For custom sizes the one-cent memory and disk budget also bounds
+    the funded default. At 24 GiB and 40 GB the maximum idle window is 159 s. A command within the window finds the VM running, with its processes and
     `/tmp`; after it, the VM's workspace is committed, the VM stops and the next command boots a new one. Idle time is
     never billed; for a new or unfunded account it counts toward the daily VM minutes. Any other value (out of range
     for the size, not a whole number) is `400 invalid_idle_timeout`. It is replaced with the rest of `sandbox` (one

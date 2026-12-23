@@ -64,7 +64,7 @@ export const fields: Partial<Record<string, Fields>> = {
   reset_session_models: { ids: "list", modelDiffers: "boolean", agent: "text", dryRun: "boolean", cursor: "text" },
   update_session_config: {
     instructions: "text", systemPrompt: "text", tools: "json", mcpServers: "json", builtins: "list",
-    builtinTools: "list", skills: "list", approvalRequired: "list",
+    builtinTools: "list", skills: "list", approvalRequired: "list", sandbox: "json",
   },
   update_session_model: { model: "text", expectedModel: "text", keyScope: "text" },
   update_session_spend_limit: { spendLimitUsd: "number", expectedSpendLimitUsd: "number" },

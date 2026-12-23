@@ -82,6 +82,26 @@ legacy slug imports to the new identity then.
 Agent tokens (`agt_tok_...`) are not a separate resource: the API mints one per agent and returns it from the upsert,
 so it is `camelrun_session.agent_token`.
 
+## Sandbox size
+
+For `camelrun_session`, `camelrun_agent` and `camelrun_definition`, choose either a named
+`sandbox.instance_type` (`standard-1` through `standard-4`) or a custom Cloudflare Container size.
+The hosted default stays `standard-2`. Larger sizes cost more per second of command execution.
+
+```hcl
+sandbox = {
+  custom_instance_type = {
+    vcpu       = 8
+    memory_mib = 24576
+    disk_mb    = 40000
+  }
+}
+```
+
+All three values are required. Set 0.0625 to 8 vCPU, 256 to 24576 MiB memory and 2000 to 40000 MB disk.
+Memory and disk take whole numbers. The example reports `effective_instance_type = "custom:8:24576:40000"`
+on a session.
+
 ## Behaviour
 
 - **No drift.** What the API fills in or normalises is read back without a diff: defaults (`queue`, `dreaming`,

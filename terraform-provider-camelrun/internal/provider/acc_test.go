@@ -220,6 +220,44 @@ resource "camelrun_agent" "b" {
 	accTest(t, resource.TestStep{Config: cfg, ExpectError: regexp.MustCompile(`agent_exists`)})
 }
 
+func TestAccCustomInstance(t *testing.T) {
+	key := acctest.RandomWithPrefix("tf-custom")
+	cfg := func(size string) string {
+		return fmt.Sprintf(`
+resource "camelrun_session" "s" {
+  key = %q
+  model = "mock/echo"
+  sandbox = { %s }
+}
+`, key, size)
+	}
+	named := cfg(`instance_type = "standard-4"`)
+	custom := cfg(`custom_instance_type = { vcpu = 8, memory_mib = 24576, disk_mb = 40000 }`)
+	const session = "camelrun_session.s"
+	accTest(t,
+		resource.TestStep{Config: named},
+		resource.TestStep{
+			Config: custom,
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(session, "effective_instance_type", "custom:8:24576:40000"),
+				resource.TestCheckNoResourceAttr(session, "sandbox.instance_type"),
+				resource.TestCheckResourceAttr(session, "sandbox.custom_instance_type.memory_mib", "24576"),
+			),
+		},
+		noDrift(custom),
+		importStep(session, "agent_token"),
+		resource.TestStep{
+			Config: named,
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(session, "effective_instance_type", "standard-4"),
+				resource.TestCheckNoResourceAttr(session, "sandbox.custom_instance_type"),
+			),
+		},
+		noDrift(named),
+		resource.TestStep{Config: cfg(""), Check: resource.TestCheckResourceAttr(session, "effective_instance_type", "standard-2")},
+	)
+}
+
 func TestAccDefinitionAndAgentFromIt(t *testing.T) {
 	slug := acctest.RandomWithPrefix("tf-def")
 	key := acctest.RandomWithPrefix("tf-from-def")

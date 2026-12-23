@@ -210,6 +210,11 @@ async function resolveVariant(env: Env, tenantId: string, v: NormalizedRunInput[
 }
 
 export function evalConfig(state: AgentUpsertInput | AgentConfig, model: string): SwarmWorkerConfig {
+  // AgentDO stores size separately. The worker reads a sandbox as a full replacement,
+  // so rejoin them before applying variant overrides. Definitions already use the nested form.
+  const sandbox = "instanceType" in state && state.instanceType
+    ? { ...state.sandbox, instanceType: state.instanceType }
+    : state.sandbox;
   return {
     model,
     instructions: state.instructions,
@@ -229,8 +234,7 @@ export function evalConfig(state: AgentUpsertInput | AgentConfig, model: string)
     ...(state.webTools ? { webTools: state.webTools } : {}),
     ...(state.browser ? { browser: state.browser } : {}),
     ...(state.search ? { search: state.search } : {}),
-    ...(state.sandbox ? { sandbox: state.sandbox } : {}),
-    ...("instanceType" in state && state.instanceType ? { instanceType: state.instanceType } : {}),
+    ...(sandbox ? { sandbox } : {}),
   } as SwarmWorkerConfig;
 }
 
@@ -311,6 +315,12 @@ export async function createEvalRun(env: Env, auth: AuthContext, raw: Record<str
   for (const v of input.variants) {
     // Resolve the control once. A concurrent edit cannot change one arm between lookups.
     const cfg = frozen ? { ...frozen.base, ...v.config } as SwarmWorkerConfig : await resolveVariant(env, tenantId, v, defaultModel);
+    // Evals also accept a top-level size override. Keep any services and packages when applying it.
+    if (cfg.instanceType !== undefined && cfg.sandbox && typeof cfg.sandbox === "object" && !Array.isArray(cfg.sandbox)
+      && (v.config.sandbox === undefined || cfg.sandbox.instanceType === undefined)) {
+      cfg.sandbox = { ...cfg.sandbox, instanceType: cfg.instanceType };
+      delete cfg.instanceType;
+    }
     if (!cfg.model) cfg.model = defaultModel;
     await assertPriced(env, cfg.model, defaultModel, `Variant '${v.name}'`);
     if (prompts.length !== set.cases.length) {

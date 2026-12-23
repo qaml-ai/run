@@ -107,6 +107,26 @@ Other run options: `wait=False` (return at once; or use `submit()`), `idempotenc
 `while_running="queue" | "steer"`, `output_schema` with `output_schema_retries`, `max_steps`,
 `spend_limit_usd` and `actor`.
 
+### Sandbox size
+
+Pass a `sandbox` dictionary to `client.agents.upsert`, or to v3 agent writes, `create_session` or `update_session_config`.
+Use camelCase inside the dictionary. The value of `instanceType` can be `"standard-1"` through `"standard-4"`,
+`None` for the deployment default (hosted `"standard-2"`), or a custom size.
+
+```python
+from camelai_run import CamelRun, SandboxConfig
+
+sandbox: SandboxConfig = {"instanceType": {"vcpu": 8, "memoryMib": 24576, "diskMb": 40000}}
+with CamelRun() as client:
+    client.agents.upsert("builder", sandbox=sandbox)
+```
+
+Custom sizes require 0.0625–8 vCPU, 256–24576 MiB memory and 2000–40000 MB disk.
+Memory and disk take whole numbers. Larger sizes cost more per second of command execution.
+The sandbox is replaced as a whole, so include any other sandbox settings you want to keep.
+On a v2 upsert or v3 `update_session_config`, pass `sandbox=None` to clear the environment and restore the default size.
+Omit `sandbox` to leave the saved settings alone.
+
 ### Async
 
 ```python

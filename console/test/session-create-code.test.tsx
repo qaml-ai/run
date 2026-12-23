@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NewAgentSheet } from "@/components/agent-new-sheet";
-import type { AgentSummary } from "@/lib/api";
+import type { AgentSummary, SandboxConfig } from "@/lib/api";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -20,11 +20,11 @@ const definition = {
   config: { model: "anthropic/claude-sonnet-4-5", instructions: "Triage tickets.", builtins: ["files", "bash", "web_fetch"] },
 };
 
-function openSheet(agents: AgentSummary[] = []) {
+function openSheet(agents: AgentSummary[] = [], sandbox?: SandboxConfig) {
   vi.stubGlobal("fetch", vi.fn(async (path: string) => {
     if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
     if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
-    if (path === "/console/v2/definitions") return json({ definitions: [definition] });
+    if (path === "/console/v2/definitions") return json({ definitions: [{ ...definition, config: { ...definition.config, sandbox } }] });
     if (path === "/console/v2/repos") return json({ repos: [] });
     throw new Error(`Unexpected ${path}`);
   }));
@@ -81,6 +81,23 @@ describe("New session", () => {
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "triage-2" } });
     fireEvent.click(sheet.getByRole("button", { name: /^Create from code/ }));
     expect(createCode(sheet)).toContain(`-d '{\n  "definition": "support-agent"\n}'`);
+  });
+
+  it("shows the inherited price and keeps the environment when customizing a session", async () => {
+    const sandbox = { instanceType: { vcpu: 8, memoryMib: 24576, diskMb: 40000 }, prewarm: "never" };
+    const sheet = openSheet([], sandbox);
+    await userEvent.click(await sheet.findByLabelText(/^Start from an agent/));
+    await userEvent.click(await screen.findByRole("option", { name: "support-agent" }));
+    expect(sheet.getByText(/8 vCPU · 24576 MiB · 40000 MB · \$0\.0002228 per second/)).toBeTruthy();
+    fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "my-session" } });
+    fireEvent.click(sheet.getByRole("button", { name: /^Create from code/ }));
+    fireEvent.click(sheet.getByRole("button", { name: "Customize" }));
+    expect(createCode(sheet)).not.toContain('"sandbox"');
+    fireEvent.change(sheet.getByLabelText("vCPU"), { target: { value: "6" } });
+    expect(createCode(sheet)).toContain('"instanceType": {"vcpu": 6, "memoryMib": 24576, "diskMb": 40000}');
+    expect(createCode(sheet)).toContain('"prewarm": "never"');
+    fireEvent.click(sheet.getByRole("button", { name: "Use the agent as it is" }));
+    expect(createCode(sheet)).not.toContain('"sandbox"');
   });
 
   it("never shows the request for a name that's taken, since it would replace that agent's setup", () => {

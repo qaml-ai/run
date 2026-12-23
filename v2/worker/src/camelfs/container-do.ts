@@ -23,7 +23,7 @@ import {
 import { recordCredentialUsage, resolveEgressCredentials } from "../credentials/resolver.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, installsPackages, systemPackages, type SandboxEnvBuildPhase, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
-import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, vmSizesSupported, vmStartInstance, type VmSize } from "../lib/vm-size.ts";
+import { deploymentVmSize, isVmSize, invalidInstanceType, vmSizeKey, vmSizesSupported, vmStartInstance, type VmSize } from "../lib/vm-size.ts";
 
 declare global {
   namespace Cloudflare {
@@ -507,7 +507,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       throw new ApiError(409, "container_already_used", "A container serves one VM only; this one already served another");
     }
     const egress = network ? sandboxEgress(network) : null;
-    if (size !== undefined && size !== null && !isVmSize(size)) throw new ApiError(400, "invalid_instance_type", `instance type must be one of ${VM_SIZES.join(", ")}`);
+    if (size !== undefined && size !== null && !isVmSize(size)) throw invalidInstanceType("size");
     // The deployment's default runs anywhere; another size needs CAMELFS_VM_SIZES=on.
     if (size && size !== deploymentVmSize(this.env) && !vmSizesSupported(this.env)) {
       throw new ApiError(501, "instance_type_unsupported", "This camelfs deployment cannot start a VM at a chosen instance type (CAMELFS_VM_SIZES is not on)");
@@ -587,8 +587,10 @@ export class CamelfsContainerDO extends DurableObject<Env> {
 
   /** The size this VM's container starts at, or null for the deployment's instance type. */
   private async boundSize(): Promise<VmSize | null> {
-    const size = await this.ctx.storage.get<string>(SIZE_BIND_KEY);
-    return isVmSize(size) ? size : null;
+    const size = await this.ctx.storage.get<unknown>(SIZE_BIND_KEY);
+    if (size == null) return null;
+    if (!isVmSize(size)) throw invalidInstanceType("bound size");
+    return size;
   }
 
   /** What this VM's egress gateway enforces (its allowed hosts, or a denylist's blocked hosts), or null for unrestricted. */

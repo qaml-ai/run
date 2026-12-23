@@ -52,9 +52,30 @@ out only for changes that reach it, never for camelfsd's tests, test data,
 docs or scripts. Production starts it at instance type
 `standard-2` by default (an agent's `sandbox.instanceType` picks another). A container is locked to one repo lineage.
 
+### Workspace size
+
+Cloudflare workspaces accept `standard-1` through `standard-4` or an explicit
+`sandbox.instanceType` object. The hosted default stays at `standard-2`.
+To request 8 vCPU, 24 GiB and 40 GB, send the following configuration.
+
+```json
+{"sandbox":{"instanceType":{"vcpu":8,"memoryMib":24576,"diskMb":40000}}}
+```
+
+| Custom field | Minimum | Maximum | Unit |
+| --- | ---: | ---: | --- |
+| `vcpu` | 0.0625 | 8 | vCPU |
+| `memoryMib` | 256 | 24576 | whole MiB |
+| `diskMb` | 2000 | 40000 | whole MB |
+
+All three fields are required. The [Cloudflare image limit](https://developers.cloudflare.com/containers/platform/limits/)
+equals the selected disk size, up to 40 GB. Snapshots still have a separate 20 GB limit.
+Allow space for the image, environment and command output. The smallest configurations
+can fail to start or run out of memory. The named `lite` and `basic` tiers remain unavailable.
+
 **Workspace.** The daemon (`camelfs-cf-containerd`) mounts the committed tree
-as a lazy, read-only FUSE lower layer, with a tmpfs-backed overlayfs on top at
-`/workspace`. After each command the lineage DO collects the changes in two
+as a lazy, read-only FUSE lower layer, with a disk-backed overlayfs at
+`/workspace` and a 512 MiB tmpfs fallback. After each command the lineage DO collects the changes in two
 phases and commits them atomically. A lost container (`410 vm_lost`) boots
 fresh from the committed head. Details are in `v2/README.md` and
 `v2/docs/CAMELFS_CONTRACT.md`.
@@ -120,13 +141,17 @@ mount, +6 ms at shell start, nothing per command.
   window only grows while it runs) and at most what one idle period costs for
   a cent at the VM's size, within 540 s (the VM's 600 s ref lease and its
   container's 10-minute orphan guard): 540 s at `standard-1` and `standard-2`,
-  473 s at `standard-3`, 318 s at `standard-4`. A cent is 1.5 times the mean
+  473 s at `standard-3`, 318 s at `standard-4`, 159 s at 24 GiB and 40 GB.
+  For custom sizes the same budget limits the funded default. A cent is 1.5 times the mean
   model cost of a production run that used a VM (7 days to 2026-12-08:
   $0.0066). A new or unfunded account may set it too; its idle seconds count
   toward its daily VM minutes, as the rest of its VM time does.
 - VM time is metered in milliseconds and billed at Cloudflare's cost for the sandbox's instance type, with no margin:
-  $0.00003584 per second at `standard-2` (the default), $0.00002056 at `standard-1`, up to $0.0001114 at `standard-4`
-  (`v2/worker/src/lib/vm-size.ts`).
+  $0.00003584 per second at `standard-2` (the default), $0.00002056 at `standard-1`, $0.0001114 at `standard-4`
+  and $0.0002228 at the custom maximum. Multiply provisioned vCPU by $0.000020,
+  memory in GiB by $0.0000025 and disk in GB by $0.00000007 and add the three
+  amounts for a command second (`v2/shared/vm-size.ts`). Cloudflare bills only
+  active CPU. camelRun prices command wall time at the provisioned CPU.
 
 **Network.** Containers start with internet access (`enableInternet: true` in
 `v2/worker/src/camelfs/container-do.ts`), and there is no egress allowlist.

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, type api, type BuiltinSuite } from "@/lib/api";
+import { sizeDraft } from "@/lib/sandbox-size";
 import { changedEdits, draftEdits, draftIsDirty, planAgentSave, saveAgentSettings, withBearer, type AgentEdits } from "@/pages/agent/settings-save";
 
 const agent = {
@@ -247,6 +248,40 @@ describe("own-run limits", () => {
       expect(problems.runLimits?.[key]).toBeTruthy();
       expect(changed).toEqual({});
     }
+  });
+});
+
+describe("sandbox size", () => {
+  const max = { vcpu: 8, memoryMib: 24576, diskMb: 40000 };
+  const current = { ...agent, sandbox: { instanceType: max, prewarm: "never", env: { MODE: "test" } } };
+
+  it("accepts the minimum, preserves a saved size and lets the user go back to the deployment default", () => {
+    const min = { vcpu: 0.0625, memoryMib: 256, diskMb: 2000 };
+    expect(draftIsDirty(current, { sandbox: sizeDraft(max) })).toBe(false);
+    expect(planAgentSave(current, { sandbox: { instanceType: { diskMb: 40000, memoryMib: 24576, vcpu: 8 } } })).toEqual([]);
+    expect(draftEdits(current, { sandbox: sizeDraft(min) }).changed).toEqual({ sandbox: { instanceType: min } });
+    const reset = draftEdits(current, { sandbox: sizeDraft(null) }).changed;
+    expect(planAgentSave(current, reset)[0].body).toEqual({ sandbox: { ...current.sandbox, instanceType: null } });
+    expect(planAgentSave(current, { instructions: "New text" })[0].body).not.toHaveProperty("sandbox");
+  });
+
+  it.each([
+    { vcpu: 0.0624 }, { vcpu: 8.01 }, { vcpu: Infinity }, { vcpu: NaN },
+    { memoryMib: 255 }, { memoryMib: 24577 }, { memoryMib: 512.5 },
+    { diskMb: 1999 }, { diskMb: 40001 }, { diskMb: 3000.5 },
+  ])("refuses invalid custom resources %o", overrides => {
+    const draft = { sandbox: sizeDraft({ ...max, ...overrides }) };
+    expect(draftIsDirty(agent, draft)).toBe(true);
+    const { changed, problems } = draftEdits(agent, draft);
+    expect(problems.sandbox).toBe(true);
+    expect(changed).toEqual({});
+  });
+
+  it("does not overwrite a newer environment when changing size", async () => {
+    const call = vi.fn().mockResolvedValue({ ...current, sandbox: { ...current.sandbox, prewarm: "always" } });
+    const result = await saveAgentSettings(current, { sandbox: { instanceType: "standard-4" } }, call, true);
+    expect(result.failed?.error).toMatchObject({ status: 409 });
+    expect(call).toHaveBeenCalledTimes(1);
   });
 });
 

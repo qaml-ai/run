@@ -113,6 +113,25 @@ Use `[]` to exclude both helpers and all other tools governed by the list, or `n
 
 Errors are `CamelRunError` with the API's `code` and the HTTP `status`.
 
+## Sandbox size
+
+Use `sandbox.instanceType` on v2 agents and definitions, v3 agents and v3 sessions.
+Choose `standard-1` through `standard-4`, `null` for the deployment default (hosted `standard-2`), or a custom size.
+
+```ts
+import { CamelRun, type SandboxInstanceType } from "@camelai/run";
+
+const instanceType: SandboxInstanceType = { vcpu: 8, memoryMib: 24576, diskMb: 40000 };
+const client = new CamelRun();
+await client.agents.upsert("builder", { sandbox: { instanceType } });
+```
+
+Custom sizes require 0.0625–8 vCPU, 256–24576 MiB memory and 2000–40000 MB disk.
+Memory and disk take whole numbers. Larger sizes cost more per second of command execution.
+The sandbox is replaced as a whole, so include any other sandbox settings you want to keep.
+For an existing v3 session, call `client.sessions.updateConfig("builder", { sandbox: { instanceType } })`
+on a `CamelRunV3` client. Pass `{ sandbox: null }` to clear the environment and restore the default size.
+
 ## Continuing a trace
 
 Pass a W3C version 00 `traceparent` to `agent.run`, `submit`, `steer` or `stream`. The SDK sends it as a header

@@ -18,7 +18,7 @@ import { assertByokInfraFunds, platformCreditReserve } from "../tenant/shared.ts
 import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig, type StartRunHints } from "../types.ts";
 import { deliverDueSettlements, enqueueSettlement, readRunBilling, type OwedSettlement } from "./settlement-outbox.ts";
-import type { VmSize } from "../lib/vm-size.ts";
+import { vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { platformSearchCredentials, WebSearchError, type SearchCredentialResolver, type SearchOutcome } from "./web/search.ts";
 import type { BillingUsageEvent } from "./extensions.ts";
 import { assertPlatformModelPriced, byokUsageCost, calculateVmCostUsd, assertModelCostResolved, mergeCostSource, resolveTenantByokProvider } from "./models.ts";
@@ -97,6 +97,7 @@ export async function recordVmBillableMs(t: Engine, billableMs: number, size: Vm
   if (tracker?.needsLegacyDefault) await pinLegacyModel(t, tracker, cfg);
   const model = tracker?.billingModel ?? standaloneModel ?? (await t.resolveDefaultConfig(cfg)).model;
   const addedCost = calculateVmCostUsd(billableMs, size);
+  const key = vmSizeKey(size);
   if (!tracker) {
     // MONEY: standalone VM execution (e.g. workflow bash step outside an active run) must still
     // record a durable charge-owed row in SQLite and flush it to TenantDO.
@@ -112,7 +113,7 @@ export async function recordVmBillableMs(t: Engine, billableMs: number, size: Vm
         vmMs: billableMs,
         vmUsd: addedCost,
         costUsd: addedCost,
-        note: `Workflow VM ${cfg.key} (${cfg.id}) at ${size}`,
+        note: `Workflow VM ${cfg.key} (${cfg.id}) at ${key}`,
         agentId: cfg.id,
         ...(standaloneByok ? { byok: true } : {}),
       },
@@ -122,7 +123,7 @@ export async function recordVmBillableMs(t: Engine, billableMs: number, size: Vm
   renewConcurrencySlotIfDue(t, tracker);
   tracker.usage.vmMs += billableMs;
   tracker.usage.vmUsd = Number(((tracker.usage.vmUsd ?? 0) + addedCost).toFixed(8));
-  tracker.usage.vmMsByInstanceType = { ...tracker.usage.vmMsByInstanceType, [size]: (tracker.usage.vmMsByInstanceType?.[size] ?? 0) + billableMs };
+  tracker.usage.vmMsByInstanceType = { ...tracker.usage.vmMsByInstanceType, [key]: (tracker.usage.vmMsByInstanceType?.[key] ?? 0) + billableMs };
   tracker.usage.costUsd = Number((tracker.usage.costUsd + addedCost).toFixed(8));
   persistTrackerProgress(t, tracker);
 }

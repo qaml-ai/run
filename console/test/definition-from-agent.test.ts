@@ -42,4 +42,12 @@ describe("start a definition from an agent", () => {
     expect(setup.config.sandbox).toBeUndefined();
     expect(setup.skipped).toEqual(["sandbox environment"]);
   });
+
+  it("keeps the chosen resources while omitting a masked environment", async () => {
+    const instanceType = { vcpu: 0.5, memoryMib: 1024, diskMb: 10000 };
+    serve({ id: "agt_1", key: "masked", builtins: [], sandbox: { instanceType, env: { TOKEN: "***" } } });
+    const setup = await agentSetup("agt_1");
+    expect(setup.config.sandbox).toEqual({ instanceType });
+    expect(setup.skipped).toEqual(["sandbox environment"]);
+  });
 });

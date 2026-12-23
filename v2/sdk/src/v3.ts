@@ -2,13 +2,14 @@ import { buildQuery } from "./agent.ts";
 import { traceHeaders } from "./trace.ts";
 import { DEFAULT_BASE_URL, readEnv, throwHttpError } from "./client.ts";
 import {
-  CamelRunError, type AgentEvent, type AnswerInputPayload, type CamelRunOptions, type DefinitionConfig, type FetchLike,
+  CamelRunError, type AgentEvent, type AgentSummary, type AnswerInputPayload, type CamelRunOptions, type DefinitionConfig, type FetchLike,
   type HistoryMessage, type RunFile, type RunOptions, type RunRecord, type RunResponseUsage, type RunResponseTotals, type RunToolCall,
   type RunUsage, type StatelessRunOptions, type TraceOptions,
 } from "./types.ts";
 import { v3Routes, type V3Operation } from "./v3-routes.ts";
 
 export { CamelRunError, v3Routes, type V3Operation };
+export type { CustomSandboxInstanceType, NamedSandboxInstanceType, SandboxInstanceKey, SandboxInstanceType } from "./types.ts";
 export type AgentId = `agent_${string}`;
 export type SessionId = `agt_${string}`;
 export type SessionState = "active" | "waiting" | "queued" | "idle" | "deleting";
@@ -37,6 +38,8 @@ export interface Session extends AgentReference {
   agentRevision: number | null;
   state: SessionState;
   status?: "running" | "idle";
+  /** Single-session reads include the effective instance size. */
+  sandbox?: AgentSummary["sandbox"];
   createdAt: number;
   updatedAt: number;
 }
@@ -249,7 +252,7 @@ export class CamelRunV3 {
       this.request<{ sessions: SessionListItem[]; total: number; complete: boolean; nextCursor: string | null;
         counts: { total: number; waitingForAnswer: number; lastRunFailed: number };
         failures24h: { runs: number; sessions: number }; scope: JsonObject; coverage: JsonObject }>("list_sessions", { query }),
-    updateConfig: (session: string, body: Pick<DefinitionConfig, "instructions" | "tools" | "mcpServers" | "builtins" | "builtinTools" | "skills">
+    updateConfig: (session: string, body: Pick<DefinitionConfig, "instructions" | "tools" | "mcpServers" | "builtins" | "builtinTools" | "skills" | "sandbox">
       & { systemPrompt?: string; approvalRequired?: string[] }) =>
       this.request<Session & JsonObject>("update_session_config", { params: { session }, body }),
     resetModels: (body: ResetSessionModels) => this.request<SessionModelResult>("reset_session_models", { body }),

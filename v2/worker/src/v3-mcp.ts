@@ -10,6 +10,7 @@ import type { McpExtraLike } from "./hosted-mcp-swarm.ts";
 import { MCP_BUDGET_POLICY } from "./hosted-mcp-workflows.ts";
 import { withTraceparent } from "./lib/traceparent.ts";
 import { sharedAgentConfigFields } from "./hosted-mcp-agent-config.ts";
+import { sandboxField } from "./hosted-mcp-coding.ts";
 import { collectSensitiveStrings, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
 import { boundSqlReply, SQL_MCP_MAX_BYTES, type SqlQueryResponse } from "./observability/sql-query.ts";
 import { credentialRoutes, v3Routes, webhookRoutes, type V3Operation } from "./v3-routes.ts";
@@ -57,6 +58,7 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
   const page = { limit: num, cursor: text };
   const config = {
     ...sharedAgentConfigFields,
+    sandbox: sandboxField,
     tools: sharedAgentConfigFields.tools.describe("Custom tools. Optional approvalSummary text can use {{argument}} placeholders for approval prompts."),
     handoffTools: z.array(z.string()).optional(),
   };

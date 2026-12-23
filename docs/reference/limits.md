@@ -197,7 +197,8 @@ Cancel queued agent runs with `POST /v2/agents/:idOrKey/runs/:runId/cancel` or `
 | A repo write (`POST /v2/repos/:id/write`) | 32 MiB of JSON (one Durable Object RPC, which Workers caps at 32 MiB); larger files are uploaded first (`PUT /v2/repos/:id/blobs/:hash`) and named by hash |
 | One repo file uploaded (`PUT /v2/repos/:id/blobs/:hash`) | 500 MiB: the request body the platform's edge accepts, under the 512 MiB a sandbox holds and checkpoints for one file |
 | Reading a repo file over 32 MiB (`GET /v2/repos/:id/files`) | in ranges (`offset`, `limit`) of at most 8 MiB, as base64 |
-| A running sandbox's writable layer | 512 MiB (tmpfs, emptied when the sandbox stops); past it writes fail with "no space left on device" |
+| Cloudflare workspace VM | [Custom sizes](../operations/sandbox.md#workspace-size) up to 8 vCPU, 24 GiB memory, 40 GB disk. The image must fit on the chosen disk. Hosted default `standard-2` (1 vCPU, 6 GiB, 12 GB) |
+| A running sandbox's writable layer | Free space on the instance disk after the image, environment, caches and checkpoint reserve. A 512 MiB tmpfs is the fallback. |
 | An upload's whole request | 15 minutes (other requests: 30 s without progress in the SDKs) |
 | Image the model sees natively | 5 MiB and 8,000 pixels a side (larger ones are described in text); sent at most 1,568 pixels a side, scaled down in the request |
 | PDF the model sees natively | 16 MiB and 100 pages |
