@@ -669,9 +669,10 @@ function patchPath(raw: string, cwd: string): string {
   const path = raw.trim().replaceAll("\\", "/");
   const full = resolveCamelEnvPath(path, cwd);
   // A patch is one repository commit. Scratch and virtual files cannot participate.
+  // camelFS trims the relative name again. Do not let that alias a different staged path.
   if (path.includes("\0") || path.split("/").includes("..") ||
       (path.startsWith("/") && !/^\/(workspace|bot)\//.test(path)) ||
-      !full.startsWith("/workspace/") || isVirtualSkillsPath(resolveCamelEnvPath(full))) {
+      !full.startsWith("/workspace/") || /^\/workspace\/\s/.test(full) || isVirtualSkillsPath(resolveCamelEnvPath(full))) {
     const scratchHint = isTempScratchPath(path) ? " Use write or bash for /tmp scratch files." : "";
     throw new Error(
       `Invalid patch path '${raw}': apply_patch only changes repository files under /workspace. ` +
@@ -693,13 +694,15 @@ async function preparePatch(
 ) {
   const modes = new Map<string, number>();
   const absolute = (path: string) => `/workspace/${path}`;
-  // A write preserves an existing destination's mode. Do not require readable
-  // contents for Add File or a move destination (they can overwrite a binary).
-  const stat = async (path: string) => {
+  // A pinned read returns a symlink's target text without its type. Check metadata
+  // first, including for destinations where we never need to decode the contents.
+  const stat = async (path: string): Promise<"file" | "dir" | undefined> => {
+    context.abortSignal?.throwIfAborted();
     try {
       const { entries } = await cfs.ls(lineage, { at, path });
       const entry = entries[0];
       if (entry && (entry.path !== path || entry.type === "dir")) return "dir";
+      if (entry?.type === "symlink") throw new Error(`Refusing to patch symbolic link ${absolute(path)}`);
       if (entry) modes.set(path, entry.mode);
       return entry?.type;
     } catch (error) {
@@ -707,15 +710,17 @@ async function preparePatch(
     }
   };
   const plan = await planPatch(hunks, resolve, async (path, kind) => {
-    context.abortSignal?.throwIfAborted();
     const prefix = kind === "delete" ? "Failed to read" : "Failed to read file to update";
+    const type = await stat(path);
+    if (!type) return undefined;
+    if (type === "dir") throw new Error(`${prefix} ${absolute(path)}: Is a directory (os error 21)`);
+    context.abortSignal?.throwIfAborted();
     let file: CamelFsReadResponse;
     try {
       file = await cfs.read(lineage, { at, path });
     } catch (error) {
       if (extractApiError(error)?.status !== 404) throw error;
-      if (await stat(path) !== "dir") return undefined;
-      throw new Error(`${prefix} ${absolute(path)}: Is a directory (os error 21)`);
+      return undefined;
     }
     modes.set(path, file.mode);
     // Codex read_file_text accepts any valid UTF-8, including NUL (sent as base64
@@ -733,7 +738,7 @@ async function preparePatch(
       }
     }
     throw new Error(`${prefix} ${absolute(path)}: camelFS returned a different UTF-8 byte count`);
-  }, absolute).catch(error => {
+  }, absolute, stat).catch(error => {
     if (error instanceof PatchApplyError || extractApiError(error) || context.abortSignal?.aborted) throw error;
     throw patchVerificationError(error);
   });
@@ -744,8 +749,8 @@ async function preparePatch(
       deletes.push(path);
       continue;
     }
-    if (!modes.has(path) && await stat(path) === "dir") throw new Error(`Failed to write file ${absolute(path)}`);
-    puts.push({ path, content, mode: modes.get(path) ?? 0o644 });
+    // A delete followed by a create must not carry over the old executable bit.
+    puts.push({ path, content, mode: plan.recreated.has(path) ? 0o644 : modes.get(path) ?? 0o644 });
   }
   return { puts, deletes, summary: plan.summary };
 }
@@ -1131,9 +1136,10 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Cam
         if (denial) throw denial;
         return path;
       };
-      const paths = hunks.flatMap(h => h.moveTo
+      const checkPaths = () => hunks.flatMap(h => h.moveTo
         ? [target(h.path, true), target(h.moveTo)]
         : [target(h.path, h.kind === "delete")]);
+      const paths = checkPaths();
       return withCodingMutations(envObj, paths.map(p => `/workspace/${p}`), async () => {
         context.abortSignal?.throwIfAborted();
         const repo = await getRepoInfo();
@@ -1149,9 +1155,11 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Cam
           if (!expectedCommit) throw new Error(`Branch '${branch}' not found`);
           const { puts, deletes, summary: output } = await preparePatch(cfs, lineage, expectedCommit, hunks, resolve, context);
           checkTools();
+          checkPaths(); // The final batch can omit intermediate moves and deletes.
           assertWorkspaceWritable(opts.getWorkspaceAccess?.(), { puts, deletes });
           context.abortSignal?.throwIfAborted();
           summary = output;
+          if (!puts.length && !deletes.length) return null;
           return { puts, deletes, expectedCommit, message: "apply_patch" };
         });
         return summary;

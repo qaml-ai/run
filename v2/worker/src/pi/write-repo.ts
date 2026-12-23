@@ -6,12 +6,13 @@ import { ApiError } from "../types.ts";
 // V2-L49: a deferred lineage may still reject every stale head, even for disjoint paths.
 // Share the queue between Pi and codemode without turning same-path races into silent overwrites.
 export function createFileWriter() {
+  type PreparedWrite = Parameters<typeof writeRepoCommit>[1] | null;
   const writes = createKeyedSerializer();
   const pending = new Set<string>();
   return async (
     opts: Parameters<typeof writeRepoCommit>[0],
     paths: string[],
-    prepare: () => Promise<Parameters<typeof writeRepoCommit>[1]> | Parameters<typeof writeRepoCommit>[1],
+    prepare: () => Promise<PreparedWrite> | PreparedWrite,
   ) => {
     const ref = JSON.stringify([opts.lineage, opts.branch]);
     const keys = paths.map(path => ref + normalizeRelPath(path, false));
@@ -22,7 +23,11 @@ export function createFileWriter() {
     for (const key of keys) pending.add(key);
     try {
       // Read a patch's base after earlier writes on this ref have landed.
-      return await writes.run(ref, async () => writeRepoCommit(opts, await prepare()));
+      return await writes.run(ref, async () => {
+        const write = await prepare();
+        // A patch can create and remove a temporary file without changing the repository.
+        if (write !== null) return writeRepoCommit(opts, write);
+      });
     } finally {
       for (const key of keys) pending.delete(key);
     }

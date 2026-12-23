@@ -421,10 +421,10 @@ test("Azure Terra streams a patch, executes an unadvertised edit and commits onl
   const a = await agent("patch", { model: "azure/gpt-6.1-terra" });
   const patch = (body: string) => ({ tool: "apply_patch", data: `*** Begin Patch\n${body}\n*** End Patch`, chunkSize: 7 });
   script(
-    patch("*** Add File: source\n+one\n*** Add File: old\n+remove"),
+    patch("*** Add File: source\n+zero\n*** Update File: ./source\n-zero\n+one\n*** Add File: old\n+remove"),
     { tool: "edit", data: JSON.stringify({ path: "source", edits: [{ oldText: "one", newText: "two" }] }) },
-    patch("*** Update File: source\n*** Move to: dest\n@@\n-two\n+three\n*** Delete File: old"),
-    patch("*** Add File: unwanted\n+bad\n*** Update File: dest\n-missing\n+four"),
+    patch("*** Update File: source\n*** Move to: temp\n@@\n-two\n+middle\n*** Update File: temp\n*** Move to: dest\n-middle\n+three\n*** Delete File: old"),
+    patch("*** Add File: unwanted\n+bad\n*** Update File: dest\n-three\n+partial\n*** Update File: /workspace/dest\n-missing\n+four"),
     answer,
   );
   const run = await a.run("Update files");
@@ -438,7 +438,7 @@ test("Azure Terra streams a patch, executes an unadvertised edit and commits onl
   assert.ok(capturedRequests.at(-1)!.includes("apply_patch verification failed: Failed to find expected lines in /workspace/dest:\\nmissing"));
   const repo = (await camel.agents.get(a.id)).repoId!;
   assert.equal((await camel.repos.read(repo, { path: "dest" })).content, "three\n");
-  for (const path of ["old", "source", "unwanted"]) {
+  for (const path of ["old", "source", "temp", "unwanted"]) {
     await assert.rejects(camel.repos.read(repo, { path }), { status: 404 });
   }
   const history = await camel.repos.history(repo, { limit: 10 });

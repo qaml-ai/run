@@ -735,8 +735,9 @@ test("apply_patch locks the whole edit, checks workspace policy and reports one 
   await assert.rejects(patch("*** Add File: ../out\n+x"), {
     message: `Invalid patch path '../out': ${guidance}`,
   });
-  for (const path of ["bad\0path", "../out", "/workspace/../out", "a\\..\\out", "/tmp/out", "/etc/out", " /etc/out", "./.skills/x", "/bot/.skills/x"]) {
+  for (const path of ["bad\0path", "../out", "/workspace/../out", "a\\..\\out", "/tmp/out", "/etc/out", " /etc/out", "./.skills/x", "/bot/.skills/x", "/workspace/ .skills/x", "./ a"]) {
     await assert.rejects(patch(`*** Update File: a\n*** Move to: ${path}\n old`), /Invalid patch path/);
+    await assert.rejects(patch(`*** Add File: new\n+x\n*** Update File: new\n*** Move to: ${path}\n x`), /Invalid patch path/);
   }
   for (const body of ["*** Add File: locked/b\n+b", "*** Delete File: locked/x", "*** Update File: a\n*** Move to: /bot/locked/y\n old"]) {
     await assert.rejects(patch("*** Add File: allowed\n+x\n" + body), /workspace_read_only/);
@@ -765,7 +766,7 @@ test("apply_patch locks the whole edit, checks workspace policy and reports one 
   assert.deepEqual(commits, [["repo", "commit_1"], ["repo", "commit_2"]]);
 });
 
-test("apply_patch reports Codex verification errors and overwrites Add and Move targets", async () => {
+test("apply_patch reports verification errors, requires new Add targets and overwrites Move targets", async () => {
   const client = new MockCamelFsClient({ "dir/x": "keep", a: "before", b: "replace", c: "replace" });
   const env = createCamelFsExecutionEnv({
     env: makeBaseEnv(), tenantId: "tenant", agentId: "agent", client,
@@ -777,16 +778,114 @@ test("apply_patch reports Codex verification errors and overwrites Add and Move 
     ["*** Update File: missing\n+x", "Failed to read file to update /workspace/missing: No such file or directory (os error 2)"],
     ["*** Delete File: dir", "Failed to read /workspace/dir: Is a directory (os error 21)"],
     ["*** Update File: a\n@@ unknown\n+x", "Failed to find context 'unknown' in /workspace/a"],
-    ["*** Add File: b\n+bad\n*** Update File: a\n-missing", "Failed to find expected lines in /workspace/a:\nmissing"],
+    ["*** Add File: b\n+bad", "Cannot add file: /workspace/b already exists. Use *** Update File instead."],
+    ["*** Add File: new\n+bad\n*** Update File: a\n-missing", "Failed to find expected lines in /workspace/a:\nmissing"],
   ]) await assert.rejects(patch(body), { message: "apply_patch verification failed: " + message });
   await assert.rejects(patch("*** Environment ID: other\n*** Delete File: a"), { message: "unknown turn environment id `other`" });
   await assert.rejects(patch("*** Add File: dir\n+x"), { message: "Failed to write file /workspace/dir" });
   assert.equal(client.commits.length, 0);
   assert.equal(client.files.get("b"), "replace");
-  const result = await patch("*** Update File: a\n*** Move to: b\n-before\n+after\n*** Add File: /workspace/c\n+new");
-  assert.equal(result, "Success. Updated the following files:\nA /workspace/c\nM b\n");
+  const result = await patch("*** Update File: a\n*** Move to: b\n-before\n+after\n*** Delete File: c\n*** Add File: /workspace/c\n+new");
+  assert.equal(result, "Success. Updated the following files:\nA /workspace/c\nM b\nD c\n");
   assert.deepEqual(Object.fromEntries(client.files), { "dir/x": "keep", b: "after\n", c: "new\n" });
   assert.equal(client.commits.length, 1);
+});
+
+test("apply_patch verifies the whole sequence before one pinned write, omitting temporary files", async t => {
+  const client = new MockCamelFsClient({ a: "old\n", b: "keep\n" });
+  const changed: string[][] = [];
+  const commits: string[] = [];
+  const env = createCamelFsExecutionEnv({
+    env: makeBaseEnv(), tenantId: "tenant", agentId: "agent", client,
+    ensureRepo: async () => ({ repoId: "repo", lineage: "lin", branch: "refs/heads/main" }),
+    onFilesChanged: files => changed.push(files),
+    onRepoCommit: (_repo, commit) => { commits.push(commit); },
+  });
+  const originalRead = client.read.bind(client);
+  const read = t.mock.method(client, "read", async (...args: Parameters<typeof originalRead>) => {
+    const file = await originalRead(...args);
+    return { ...file, mode: 0o755 };
+  });
+  const ls = t.mock.method(client, "ls");
+  const write = t.mock.method(client, "write");
+  const patch = (body: string) => env.applyPatch(`*** Begin Patch\n${body}\n*** End Patch`, BACKGROUND_CONTEXT);
+  const edits = `*** Delete File: b
+*** Add File: ./b
++replaced
+*** Update File: /workspace/a
+-old
++first
+*** Update File: /bot/a
+*** Move to: tmp
+-first
++second
+*** Update File: tmp
+*** Move to: dest
+-second
++third`;
+  for (const [tail, error] of [
+    ["*** Update File: dest\n-second\n+bad", /verification failed: Failed to find expected lines in \/workspace\/dest:\nsecond/],
+    ["*** Update File: a\n-old\n+bad", /Failed to read file to update \/workspace\/a/],
+    ["*** Add File: /bot/dest\n+bad", /\/workspace\/dest already exists/],
+    ["*** Delete File: tmp", /Failed to read \/workspace\/tmp/],
+  ] as const) {
+    await assert.rejects(patch(edits + "\n" + tail), error);
+  }
+  await patch("*** Add File: scratch\n+gone\n*** Delete File: ./scratch");
+  assert.equal(write.mock.callCount(), 0);
+  assert.deepEqual(Object.fromEntries(client.files), { a: "old\n", b: "keep\n" });
+  assert.deepEqual(changed, []);
+  assert.deepEqual(commits, []);
+
+  await patch(edits + "\n*** Update File: dest\n-third\n+final");
+  assert.equal(write.mock.callCount(), 1);
+  const req = write.mock.calls[0].arguments[1];
+  assert.equal(req.expectedCommit, "commit_0");
+  assert.deepEqual(req.deletes, ["a"]);
+  assert.deepEqual(req.puts, [
+    { path: "b", content: "replaced\n", mode: 0o644 },
+    { path: "dest", content: "final\n", mode: 0o644 },
+  ]);
+  for (const call of [...read.mock.calls, ...ls.mock.calls]) assert.equal(call.arguments[1]?.at, "commit_0");
+  assert.deepEqual(Object.fromEntries(client.files), { b: "replaced\n", dest: "final\n" });
+  assert.deepEqual(changed, [["b", "dest", "a"]]);
+  assert.deepEqual(commits, ["commit_1"]);
+});
+
+test("apply_patch rejects unsafe intermediate destinations and rechecks policy before writing", async t => {
+  const client = new MockCamelFsClient({ a: "old\n", "dir/file": "keep", link: "target" });
+  let readOnlyPaths: string[] = [];
+  const ls = client.ls.bind(client);
+  t.mock.method(client, "ls", async (...args: Parameters<typeof ls>) => {
+    const result = await ls(...args);
+    for (const entry of result.entries) if (entry.path === "link") entry.type = "symlink";
+    if (args[1]?.path === "late") readOnlyPaths = ["late"];
+    return result;
+  });
+  const env = createCamelFsExecutionEnv({
+    env: makeBaseEnv(), tenantId: "tenant", agentId: "agent", client,
+    ensureRepo: async () => ({ repoId: "repo", lineage: "lin", branch: "refs/heads/main" }),
+    getWorkspaceAccess: () => ({ readOnlyPaths }),
+  });
+  const patch = (body: string) => env.applyPatch(`*** Begin Patch\n${body}\n*** End Patch`, BACKGROUND_CONTEXT);
+  for (const [path, error] of [
+    ["dir", /Failed to write file \/workspace\/dir/],
+    ["link", /symbolic link/],
+    ["link/child", /symbolic link/],
+    ["a/child", /Not a directory/],
+    ["late", /workspace_read_only/],
+  ] as const) {
+    await assert.rejects(patch(`*** Update File: a
+*** Move to: ${path}
+ old
+*** Update File: ${path}
+*** Move to: safe
+ old`), error);
+  }
+  await assert.rejects(patch("*** Delete File: link\n*** Add File: link\n+bad"), /symbolic link/);
+  await assert.rejects(patch("*** Add File: x\n+file\n*** Add File: x/y\n+bad\n*** Delete File: x"), /Not a directory/);
+  assert.equal(client.commits.length, 0);
+  assert.deepEqual(Object.fromEntries(client.files), { a: "old\n", "dir/file": "keep", link: "target" });
 });
 
 test("apply_patch reads UTF-8 with a BOM or NUL and refuses lossy camelFS reads", async t => {
@@ -830,6 +929,8 @@ test("an inherited patch can only perform operations granted by the original bui
   await assert.rejects(patch(move), /write is disabled/);
   builtinTools.push("write");
   await assert.rejects(patch(move), /delete_file is disabled/);
+  await assert.rejects(patch("*** Delete File: a\n*** Add File: a\n+new"), /delete_file is disabled/);
+  await assert.rejects(patch("*** Add File: b\n+new\n*** Delete File: b"), /delete_file is disabled/);
   assert.equal(client.commits.length, 1);
   assert.equal(client.files.get("a"), "updated\n");
   builtinTools.push("delete_file");
@@ -862,8 +963,8 @@ test("codemode executes tools.apply_patch with a single patch string", async t =
   }, BACKGROUND_CONTEXT);
   t.after(() => harness.close(BACKGROUND_CONTEXT));
   const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: { provider: "mock", modelId: "default" } } });
-  const patch = "*** Begin Patch\n*** Add File: result\n+created\n*** End Patch";
-  const bare = patch.replace("result", "bare");
+  const patch = "*** Begin Patch\n*** Add File: result\n+draft\n*** Update File: result\n-draft\n+created\n*** End Patch";
+  const bare = patch.replaceAll("result", "bare");
   const code = `
     await tools.apply_patch(${JSON.stringify({ patch })})
     return await tools.apply_patch(${JSON.stringify(bare)})

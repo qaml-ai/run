@@ -89,9 +89,13 @@ await tools.apply_patch({ patch: `*** Begin Patch
 ```
 
 One patch can add, update, move and delete files under `/workspace`. Use `write` for scratch files in `/tmp`.
-All chunks must match before any files change. Use one operation per source path.
-**Add and Move overwrite existing destinations.** To move a file, put `*** Move to: newpath` after its
-`*** Update File:` header and include a chunk, even if it contains only context.
+Operations run in order. Each update must match the result of earlier operations, including moves.
+For example, after moving `notes.md` to `archive.md`, use `*** Update File: archive.md` for the next edit.
+The whole patch is verified in memory before one repository write. A failed check leaves every file unchanged.
+
+`*** Add File:` requires an absent path. To replace an existing file, update it or delete it before adding it again.
+Moves can overwrite an existing file. To move a file, put `*** Move to: newpath` after its `*** Update File:`
+header and include a chunk, even if it contains only context.
 Updates keep existing line endings on unchanged lines. Inserted lines use the first ending in the file
 or LF by default. Nonempty updates end in a newline.
 Matching tries exact lines first, then tolerates whitespace and common Unicode punctuation differences.
