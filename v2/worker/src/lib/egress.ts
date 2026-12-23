@@ -39,8 +39,8 @@ export function withDeadline(ms: number, signal?: AbortSignal | null): AbortSign
 
 export class ResponseTooLargeError extends Error {
   readonly maxBytes: number;
-  constructor(maxBytes: number) {
-    super(`response body exceeds ${maxBytes} bytes`);
+  constructor(maxBytes: number, message = `response body exceeds ${maxBytes} bytes`) {
+    super(message);
     this.name = "ResponseTooLargeError";
     this.maxBytes = maxBytes;
   }
@@ -68,11 +68,11 @@ const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
  * fails with `ResponseTooLargeError` once it exceeds `maxBytes`, cancelling the upstream stream.
  * Rejects declared `Content-Length > maxBytes` immediately before returning.
  */
-export function boundResponseBody(res: Response, maxBytes: number, token?: string): Response {
+export function boundResponseBody(res: Response, maxBytes: number, token?: string, overflowMessage?: (limit: number) => string): Response {
   const declared = Number(res.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
     void res.body?.cancel().catch(() => {});
-    throw new ResponseTooLargeError(maxBytes);
+    throw new ResponseTooLargeError(maxBytes, overflowMessage?.(maxBytes));
   }
   if (!res.body || NULL_BODY_STATUSES.has(res.status) || res.status < 200 || res.status > 599) {
     return res;
@@ -92,7 +92,7 @@ export function boundResponseBody(res: Response, maxBytes: number, token?: strin
         total += value.byteLength;
         if (total > maxBytes) {
           await reader.cancel().catch(() => {});
-          controller.error(new ResponseTooLargeError(maxBytes));
+          controller.error(new ResponseTooLargeError(maxBytes, overflowMessage?.(maxBytes)));
           return;
         }
         // Reject a reflected bearer before an MCP client parses tool schemas, results or error text.

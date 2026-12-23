@@ -21,6 +21,10 @@ WebAssembly (`quickjs-wasi`).
   - an interrupt budget of 500,000;
   - 15 minutes of active execution time (excluding parked waits; lowerable via `// @options: {"timeout_ms": ...}`).
 - **Parked script replay and upgrades (`A-H2`).**
+  - Agent codemode uses Worker Web Crypto to generate a 256-bit key per task. The key lives in the
+    task's replay state. QuickJS expands it with ChaCha20 for synchronous `crypto.randomUUID()` and
+    `crypto.getRandomValues()`. Replay starts at the same byte. Pi's 32-bit seed for `Math.random()`
+    and WASI `random_get` is separate. Scripts parked before this change retain their previous globals.
   - Both foreground codemode (`pi-durable`) and background workflows (`v2/worker/src/workflows.ts`, `v2/worker/src/agent/workflows.ts`) run via `RemoteCodemodeSandbox.start()`, so a parked script replays deterministically on wake from SQLite (`step_cache` delivery journal on background workflows; `pi-durable` journal on foreground) without holding `CodemodeSandbox`.
   - Replay refuses to continue (returning an error result in foreground or failing with `workflow_runtime_incompatible` in background, recording `codemode_resume_incompatible_total`, and logging `codemode_resume_incompatible`) when `CODEMODE_MODULE_VERSION` in `@earendil-works/pi-durable` or the workflow prelude hash (`workflow_runs.prelude_hash`) changes, or when the VM fingerprint (`workflow_runs.sandbox_fingerprint`) in `camelrun-v2-codemode-sandbox` changes (QuickJS / `quickjs-wasi` version, prelude hash, determinism version, stack size, memory limit, or interrupt budget).
   - Per-fingerprint sandbox routing is not yet implemented, so check `GET /v2/agents` (`counts.needsInput`) / open parked runs before bumping `@earendil-works/pi-durable`, `@earendil-works/pi-codemode`, or `CodemodeSandbox` limits, and watch `codemode_resume_incompatible` logs after deploy.

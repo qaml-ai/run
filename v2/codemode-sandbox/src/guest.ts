@@ -1,4 +1,5 @@
 import { codecSource } from "./codecs.ts";
+import { cryptoSource, newCryptoSeed } from "./crypto.ts";
 import { aliasSource } from "./tool-aliases.ts";
 import { urlSource } from "./url.ts";
 
@@ -98,10 +99,14 @@ export function scriptPrefix(files: boolean) {
 
 // Put setup in the argument expression so user lines keep their codemode.js
 // numbers, including scripts with // @options. Pi's globals stay read-only.
-export function scriptWithBytes(code: string, web: boolean, files: boolean, groups: [string, string[]][] = [], directMcp: string[] = []) {
+export function scriptWithBytes(
+  code: string, web: boolean, files: boolean, groups: [string, string[]][] = [], directMcp: string[] = [],
+  cryptoSeed: number[] | null = newCryptoSeed(),
+) {
   return `${scriptPrefix(files)}${code}
 })(...(() => {
   ${codecSource}
+  ${cryptoSeed === null ? "" : cryptoSource(cryptoSeed)}
   ${urlSource}
   ${web ? responseSource : ""}
   ${aliasSource}
