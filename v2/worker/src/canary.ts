@@ -171,16 +171,26 @@ function decisionsCheck(api: Api): Promise<CanaryResult> {
   });
 }
 
-async function agentRun(api: Api, key: string, builtins: string[], prompt: string): Promise<Json> {
+// V2-L93: a plain PUT on a stable key keeps the conversation and bills its history again every hour.
+async function freshAgentRun<T>(
+  api: Api, check: "web_search" | "bash" | "first_command", prompt: string,
+  verify: (run: Json, key: string, createdAt: number) => Promise<T>,
+): Promise<T> {
+  const key = `canary-${check.replaceAll("_", "-")}-${randomId("a", 6).replace("_", "")}`;
+  const createdAt = Date.now();
   await api("PUT", `/v2/agents/${key}`, {
     model: CANARY_AGENT_MODEL,
     instructions: "You are camelRun's production canary. Do exactly what is asked, then answer in one line.",
-    builtins,
-  });
-  const run = await api("POST", `/v2/agents/${key}/runs`, { prompt, wait: true, maxSteps: 4, spendLimitUsd: 0.05, whileRunning: "queue" });
-  const failure = runFailure(run);
-  if (failure) throw failure;
-  return run;
+    builtins: [check === "first_command" ? "bash" : check],
+  }, { "If-None-Match": "*" });
+  try {
+    const run = await api("POST", `/v2/agents/${key}/runs`, { prompt, wait: true, maxSteps: 4, spendLimitUsd: 0.05 });
+    return await verify(run, key, createdAt);
+  } finally {
+    await api("DELETE", `/v2/agents/${key}`).catch((error: unknown) => {
+      console.error(JSON.stringify({ event: "canary_agent_delete_failed", agent: key, error: error instanceof Error ? error.message : String(error) }));
+    });
+  }
 }
 
 function toolCalled(run: Json, pattern: RegExp): boolean {
@@ -189,21 +199,15 @@ function toolCalled(run: Json, pattern: RegExp): boolean {
 }
 
 function webSearchCheck(api: Api): Promise<CanaryResult> {
-  return timed("web_search", CANARY_AGENT_MODEL, async () => {
-    const run = await agentRun(api, "canary-web-search", ["web_search"],
-      "Call web_search once with the query \"Cloudflare Workers documentation\". Reply with only the URL of the first result.");
-    if (!toolCalled(run, /^web_search$/)) throw new CheckFailure("web_search was not called or failed", undefined, "tool_failed");
-    if (!/https?:\/\/\S+/.test(String(run.text ?? ""))) throw new CheckFailure("no result URL in the answer", undefined, "no_results");
-    return { costUsd: costOf(run) };
-  });
-}
-
-function bashCheck(api: Api): Promise<CanaryResult> {
-  return timed("bash", CANARY_AGENT_MODEL, async () => {
-    const nonce = randomId("ok", 6);
-    const run = await agentRun(api, "canary-bash", ["bash"], `Run \`echo ${nonce}\` with the bash tool. Reply with only its output.`);
-    return verifyCommand(api, "canary-bash", run, nonce);
-  });
+  return timed("web_search", CANARY_AGENT_MODEL, () => freshAgentRun(api, "web_search",
+    'Call web_search once with the query "Cloudflare Workers documentation". Reply with only the URL of the first result.',
+    async (run) => {
+      const failure = runFailure(run);
+      if (failure) throw failure;
+      if (!toolCalled(run, /^web_search$/)) throw new CheckFailure("web_search was not called or failed", undefined, "tool_failed");
+      if (!/https?:\/\/\S+/.test(String(run.text ?? ""))) throw new CheckFailure("no result URL in the answer", undefined, "no_results");
+      return { costUsd: costOf(run) };
+    }));
 }
 
 /** How often the fresh-agent check runs (`CANARY_FIRST_COMMAND_MINUTES`): 15 (every tick, the default), 30, 60 or off. */
@@ -226,7 +230,7 @@ function usageMs(usage: Json, key: string): number {
 
 async function commandHistory(api: Api, key: string, run: Json): Promise<StoredMessage[]> {
   try {
-    const page = await api("GET", `/v2/agents/${key}/history${key === "canary-bash" ? "?before=latest" : ""}`);
+    const page = await api("GET", `/v2/agents/${key}/history${key.startsWith("canary-bash-") ? "?before=latest" : ""}`);
     if (!Array.isArray(page.messages) || !run.id) throw new Error("missing history messages or run ID");
     return page.messages.filter(m => m.runId === run.id);
   } catch (error) {
@@ -316,28 +320,17 @@ async function verifyCommand(api: Api, key: string, run: Json, nonce: string, cr
 }
 
 /**
- * Speed from a customer's first minute: create a fresh agent (its own repository, no VM yet), run one bash command
- * and measure from the create call to the start of that first tool call (the run's `startedAt` and
+ * Both checks run one bash command on a fresh agent. Only first_command measures the time
+ * from the create call to the start of that first tool call (the run's `startedAt` and
  * `usage.firstToolMs`; the Worker and the AgentDO share Cloudflare's clock). The agent is deleted afterwards.
  */
-function firstCommandCheck(api: Api): Promise<CanaryResult> {
-  return timed("first_command", CANARY_AGENT_MODEL, async () => {
-    const key = `canary-first-command-${randomId("a", 6).replace("_", "")}`;
-    const createdAt = Date.now();
-    try {
-      await api("PUT", `/v2/agents/${key}`, {
-        model: CANARY_AGENT_MODEL,
-        instructions: "You are camelRun's production canary. Do exactly what is asked, then answer in one line.",
-        builtins: ["bash"],
-      });
-      const nonce = randomId("ok", 6);
-      const run = await api("POST", `/v2/agents/${key}/runs`, { prompt: `Run \`echo ${nonce}\` with the bash tool. Reply with only its output.`, wait: true, maxSteps: 4, spendLimitUsd: 0.05 });
-      return await verifyCommand(api, key, run, nonce, createdAt);
-    } finally {
-      await api("DELETE", `/v2/agents/${key}`).catch((error: unknown) => {
-        console.error(JSON.stringify({ event: "canary_agent_delete_failed", agent: key, error: error instanceof Error ? error.message : String(error) }));
-      });
-    }
+function commandCheck(api: Api, check: "bash" | "first_command"): Promise<CanaryResult> {
+  return timed(check, CANARY_AGENT_MODEL, () => {
+    const nonce = randomId("ok", 6);
+    const first = check === "first_command";
+    return freshAgentRun(api, check,
+      `Run \`echo ${nonce}\` with the bash tool. Reply with only its output.`,
+      (run, key, createdAt) => verifyCommand(api, key, run, nonce, first ? createdAt : undefined));
   });
 }
 
@@ -416,7 +409,7 @@ export async function sendOpsAlert(
 /** The fresh-agent check when it is due; a bad CANARY_FIRST_COMMAND_MINUTES is a failed check (and an alert), not a skip. */
 function firstCommandChecks(env: Env, api: Api, scheduledTime: number): Array<Promise<CanaryResult>> {
   try {
-    return firstCommandDue(env.CANARY_FIRST_COMMAND_MINUTES, scheduledTime) ? [firstCommandCheck(api)] : [];
+    return firstCommandDue(env.CANARY_FIRST_COMMAND_MINUTES, scheduledTime) ? [commandCheck(api, "first_command")] : [];
   } catch (error) {
     return [timed("first_command", undefined, () => Promise.reject(error))];
   }
@@ -431,7 +424,7 @@ export async function runCanary(env: Env, call: Call, scheduledTime: number): Pr
   const results = await Promise.all([
     ...CANARY_MODELS.map((model) => modelCheck(api, model)),
     decisionsCheck(api),
-    ...(hourly ? [webSearchCheck(api), bashCheck(api), managedAgentsCheck(api)] : []),
+    ...(hourly ? [webSearchCheck(api), commandCheck(api, "bash"), managedAgentsCheck(api)] : []),
     ...firstCommandChecks(env, api, scheduledTime),
   ]);
   for (const r of results) {
