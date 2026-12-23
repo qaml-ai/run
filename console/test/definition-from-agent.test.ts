@@ -24,9 +24,15 @@ describe("start a definition from an agent", () => {
     const setup = await agentSetup("agt_1");
     expect(setup.skipped).toEqual([]);
     expect(setup.config).toMatchObject({
+      model: "openai/gpt-6.2-sol",
       builtins: ["files", "bash"], builtinTools: ["read", "grep"], approvalRequired: ["bash"],
       network: { allowedHosts: ["example.com"] }, workspace: { readOnly: true }, sandbox: { packages: { pip: ["requests"] } },
     });
+  });
+
+  it("keeps custom provider ids intact when copying a session", async () => {
+    serve({ id: "agt_1", key: "custom", model: "my-provider/gpt-5" });
+    expect((await agentSetup("agt_1")).config.model).toBe("my-provider/gpt-5");
   });
 
   it("keeps an empty tool list and an empty host list", async () => {

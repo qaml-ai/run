@@ -1,10 +1,15 @@
-// The production Worker plus two test-only doors for retired-models-e2e: they put a retired model on an agent saved
-// before its model was retired (the API refuses to save one now), on the native agent's object and on a Managed
-// Agents agent document.
-import runtime, { AgentDO, TenantDO } from "../../worker/src/index.ts";
+// Simulate preferences saved before retirement. New writes through the API refuse these models.
+import runtime, { AgentDO, TenantDO as BaseTenantDO } from "../../worker/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
 
-export { TenantDO };
+export class TenantDO extends BaseTenantDO {
+  async pinDefaultForTest(model: string): Promise<void> {
+    this.ctx.storage.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", model);
+  }
+  async pinDefinitionForTest(slug: string, model: string): Promise<void> {
+    this.ctx.storage.sql.exec("UPDATE definitions SET config_json = json_set(config_json, '$.model', ?2) WHERE slug = ?1 RETURNING slug", slug, model).one();
+  }
+}
 
 export class RetiredModelAgent extends AgentDO {
   async pinModelForTest(model: string): Promise<void> {
@@ -17,6 +22,18 @@ export class RetiredModelAgent extends AgentDO {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/_test/pin-definition-model" && request.method === "POST") {
+      const { tenantId, slug, model } = await request.json<{ tenantId: string; slug: string; model: string }>();
+      const stub = env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as TenantDO;
+      await stub.pinDefinitionForTest(slug, model);
+      return Response.json({ ok: true });
+    }
+    if (url.pathname === "/_test/pin-default-model" && request.method === "POST") {
+      const { tenantId, model } = await request.json<{ tenantId: string; model: string }>();
+      const stub = env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as TenantDO;
+      await stub.pinDefaultForTest(model);
+      return Response.json({ ok: true });
+    }
     if (url.pathname === "/_test/pin-agent-model" && request.method === "POST") {
       const { agentId, model } = await request.json<{ agentId: string; model: string }>();
       const stub = env.AGENT_DO.get(env.AGENT_DO.idFromName(agentId)) as unknown as RetiredModelAgent;

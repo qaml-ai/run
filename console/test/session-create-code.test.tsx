@@ -75,6 +75,7 @@ describe("New session", () => {
     await userEvent.click(await screen.findByRole("option", { name: "support-agent" }));
 
     expect(sheet.getByText("Uses this agent's model, instructions and tools.")).toBeTruthy();
+    expect(sheet.getByText("anthropic/claude-sonnet-5-5")).toBeTruthy();
     expect(sheet.getByRole("link", { name: /^Edit agent/ }).getAttribute("href")).toBe("/console/agents/support-agent");
     expect(sheet.getByRole("link", { name: /^Edit agent/ }).getAttribute("target")).toBe("_blank");
 
@@ -92,6 +93,7 @@ describe("New session", () => {
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "my-session" } });
     fireEvent.click(sheet.getByRole("button", { name: /^Create from code/ }));
     fireEvent.click(sheet.getByRole("button", { name: "Customize" }));
+    expect(createCode(sheet)).toContain('"model": "anthropic/claude-sonnet-5-5"');
     expect(createCode(sheet)).not.toContain('"sandbox"');
     fireEvent.change(sheet.getByLabelText("vCPU"), { target: { value: "6" } });
     expect(createCode(sheet)).toContain('"instanceType": {"vcpu": 6, "memoryMib": 24576, "diskMb": 40000}');

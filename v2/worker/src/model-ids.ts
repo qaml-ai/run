@@ -1,14 +1,16 @@
 /**
  * Model ids without the model catalog: virtual aliases (`camelrun/default`), the default model, provider parsing and
- * key lookup order, and provider retirements. No runtime imports beyond two small leaf modules, so TenantDO, auth and
+ * key lookup order, and provider retirements. Only leaf-module imports, so TenantDO, auth and
  * the compat facades can name and check models without bundling `model-catalog-data.ts` (prices and sizes) or pi-ai.
  * pi/models.ts and model-catalog-data.ts re-export these names.
  */
 import type { ModelRef } from "@earendil-works/pi-durable";
+import { isRetiredMediaModel, retiredModelForInput, type ModelRetirement } from "../../shared/model-retirements.ts";
 import { PI_AI_OPENAI_MODEL_IDS } from "./pi-ai-openai-ids.generated.ts";
 import { ApiError, type Env } from "./types.ts";
 
 export type { ModelRef };
+export { isRetiredMediaModel, modelRetirement, PROVIDER_RETIRED_MODELS, type ModelRetirement } from "../../shared/model-retirements.ts";
 
 export const PLATFORM_AZURE_MODELS = new Set(["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"]);
 export const DEFAULT_MODEL_ID = "azure/gpt-6-luna";
@@ -129,51 +131,6 @@ export function parsePiModelRef(
   );
 }
 
-/**
- * A model its provider has retired: requests to it fail at the provider (Anthropic answers 404 `not_found_error`).
- * Its catalog row stays, so usage already recorded on it keeps its price; nothing new runs on it. A run, session,
- * agent, definition, default model or import naming it is refused with `400 model_retired`, which names
- * `replacement`. camelRun never runs `replacement` (or anything else) in its place: the caller changes the model.
- */
-export interface ModelRetirement {
-  /** Catalog id, `provider/modelId`. */
-  id: string;
-  /** The provider's name for it, for messages. */
-  name: string;
-  /** The day the provider stopped serving it (YYYY-MM-DD). */
-  retiredOn: string;
-  /** The model to move to, a catalog id. Only named in errors and listings; never used in place of `id`. */
-  replacement: string;
-  /** Who retired it. */
-  retiredBy: string;
-}
-
-/**
- * Provider retirements, from Anthropic's model deprecations page
- * (https://platform.claude.com/docs/en/about-claude/model-deprecations, checked 2026-12-02). These dates are the
- * Claude API's; Bedrock and Vertex set their own, so `amazon-bedrock/` ids are not listed. The dated ids next to the
- * catalog's aliases are listed too: a tenant's own Anthropic key can name them, and they fail the same way.
- */
-export const PROVIDER_RETIRED_MODELS: readonly ModelRetirement[] = [
-  // Replacement chosen by camelRun (2026-12-02): Haiku 5.5, not the page's Haiku 4.5.
-  ...["claude-3-5-haiku-latest", "claude-3-5-haiku-20241022"].map((modelId) => ({
-    id: `anthropic/${modelId}`, name: "Claude Haiku 3.5", retiredOn: "2026-02-19", replacement: "anthropic/claude-haiku-5-5", retiredBy: "Anthropic",
-  })),
-  ...["claude-sonnet-4-0", "claude-sonnet-4-20250514"].map((modelId) => ({
-    id: `anthropic/${modelId}`, name: "Claude Sonnet 4", retiredOn: "2026-06-15", replacement: "anthropic/claude-sonnet-5-5", retiredBy: "Anthropic",
-  })),
-  ...["claude-sonnet-4-5", "claude-sonnet-4-5-20250929"].map((modelId) => ({
-    id: `anthropic/${modelId}`, name: "Claude Sonnet 4.5", retiredOn: "2026-11-30", replacement: "anthropic/claude-sonnet-5-5", retiredBy: "Anthropic",
-  })),
-];
-
-const RETIRED_BY_ID = new Map(PROVIDER_RETIRED_MODELS.map((r) => [r.id.toLowerCase(), r]));
-
-/** The provider retirement of exactly `provider/modelId` (case-insensitive), if it has one. */
-export function modelRetirement(rawModel: string | null | undefined): ModelRetirement | undefined {
-  return rawModel ? RETIRED_BY_ID.get(rawModel.trim().toLowerCase()) : undefined;
-}
-
 /** The `400 model_retired` error for a retired model: what was retired, by whom, and what to use instead. */
 export function modelRetiredError(retirement: ModelRetirement): ApiError {
   return new ApiError(
@@ -190,15 +147,19 @@ export function modelRetiredError(retirement: ModelRetirement): ApiError {
  */
 export function retirementOf(rawModel: string | null | undefined, env?: Pick<Env, "DEFAULT_MODEL">) {
   if (typeof rawModel !== "string" || !rawModel.trim()) return undefined;
-  const direct = modelRetirement(rawModel) ?? modelRetirement(expandModelAlias(rawModel.trim(), env));
-  if (direct) return direct;
-  try {
-    const ref = parsePiModelRef(rawModel, env);
-    return modelRetirement(`${ref.provider}/${ref.modelId}`);
-  } catch {
-    // A model with no provider is refused elsewhere, with its own error.
-    return undefined;
-  }
+  return retiredModelForInput(expandModelAlias(rawModel.trim(), env));
+}
+
+/** Resolve a saved preference for new work only. Never use this for pricing, receipts, history or explicit input. */
+export function storedModelId(raw: string | undefined, env?: Pick<Env, "DEFAULT_MODEL">): string {
+  const model = concreteModelId(raw, env);
+  return retiredModelForInput(model)?.replacement ?? model;
+}
+
+/** Alias targets belong to their provider. Azure targets are deployment names chosen by the tenant. */
+export function aliasTargetRetirement(provider: string, upstream: string | undefined) {
+  if (!upstream || provider === "azure") return undefined;
+  return retiredModelForInput(`${provider}/${upstream}`);
 }
 
 /**
@@ -208,4 +169,7 @@ export function retirementOf(rawModel: string | null | undefined, env?: Pick<Env
 export function assertModelNotRetired(rawModel: string | null | undefined, env?: Pick<Env, "DEFAULT_MODEL">): void {
   const retirement = retirementOf(rawModel, env);
   if (retirement) throw modelRetiredError(retirement);
+  if (rawModel && isRetiredMediaModel(rawModel)) {
+    throw new ApiError(400, "model_retired", `Media model '${rawModel}' has retired`);
+  }
 }

@@ -49,6 +49,16 @@ describe("evals judge planning", () => {
     assert.equal(row.answer_text, "previous answer");
   });
 
+  it("refuses a new retired judge and resolves old judge choices without rewriting the eval set", () => {
+    const judge = { model: "openai/gpt-5-nano" };
+    const grader = { type: "llm" as const, id: "llm", rubric: "Polite", judge };
+    const saved = { ...set, defaults: { graders: [grader] } };
+    assert.throws(() => normalizeEvalSetInput(saved), { code: "model_retired", replacement: "openai/gpt-6-luna" });
+    const items = buildJudgeItems(saved, rows.filter(r => r.caseId === "a"));
+    assert.deepEqual(items.map(item => item.target.config.model), ["openai/gpt-6-luna", "openai/gpt-6-luna"]);
+    assert.equal(judge.model, "openai/gpt-5-nano");
+  });
+
   it("builds one item per pending judge, with its own model, prompt and metadata", () => {
     const items = buildJudgeItems(set, rows);
     assert.equal(items.length, 4);

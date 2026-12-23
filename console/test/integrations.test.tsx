@@ -330,7 +330,7 @@ describe("channels", () => {
 
     await screen.findByRole("dialog", { name: "slack" });
     expect(writes).toEqual([
-      { method: "PUT", path: "/console/v2/definitions/support-triage-slack", body: { model: "openai/gpt-5", instructions: "Triage tickets.", builtins: ["files"] } },
+      { method: "PUT", path: "/console/v2/definitions/support-triage-slack", body: { model: "openai/gpt-6.2-sol", instructions: "Triage tickets.", builtins: ["files"] } },
       { method: "POST", path: channelsPath, body: { kind: "slack", name: "slack", definition: "support-triage-slack", scope: "thread", access: { mode: "owner" } } },
     ]);
   });

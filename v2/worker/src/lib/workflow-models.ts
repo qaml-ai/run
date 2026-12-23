@@ -5,7 +5,7 @@
 import { listV2Models, type V2ModelView } from "../models.ts";
 import { modelUnavailableReason, RETIRED_MODEL_IDS, type ModelUnavailableReason } from "../model-availability.ts";
 import { lookupCatalogModel } from "../model-catalog-data.ts";
-import { concreteModelId, expandModelAlias, inferBareProvider, modelRetirement, parsePiModelRef, retirementOf, VIRTUAL_MODEL_ALIASES } from "../model-ids.ts";
+import { storedModelId, expandModelAlias, inferBareProvider, modelRetirement, parsePiModelRef, retirementOf, VIRTUAL_MODEL_ALIASES } from "../model-ids.ts";
 import { getDynamicOpenRouterPrice } from "../pi/openrouter-prices.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import type { DeclaredModelSpec, Env } from "../types.ts";
@@ -163,7 +163,7 @@ export async function checkWorkflowModel(
   const trimmedLower = trimmed.toLowerCase();
   const expanded =
     trimmedLower === "camelrun/default"
-      ? concreteModelId(await ctx.getDefaultModel(), ctx.env)
+      ? storedModelId(await ctx.getDefaultModel(), ctx.env)
       : expandModelAlias(VIRTUAL_MODEL_ALIASES[trimmedLower] ? trimmedLower : trimmed, ctx.env);
 
   if (isMockModel(expanded)) {
@@ -173,7 +173,7 @@ export async function checkWorkflowModel(
     return fail("mock_model_disabled", `Model '${trimmed}' is disabled for this account`);
   }
 
-  const retirement = retirementOf(expanded, ctx.env) ?? retirementOf(trimmed, ctx.env);
+  const retirement = retirementOf(expanded, ctx.env);
   if (retirement) {
     return fail(
       "model_retired",

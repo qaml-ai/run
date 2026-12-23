@@ -18,7 +18,7 @@ export { assertModelNotRetired, retirementOf } from "./model-ids.ts";
  * - `batch_only`: an OpenRouter `:batch` variant, which chat/completions cannot use;
  * - `retired`: kept in the catalog only so existing usage still bills at its price;
  * - `model_retired`: its provider retired it (PROVIDER_RETIRED_MODELS), so every request to it fails there; the
- *   listing names the `replacement`. Unlike `retired`, existing agents on it fail too, with `model_retired`;
+ *   listing names the `replacement` used for saved preferences;
  * - `context_unknown`: a tenant's model alias with no declared context window (`models` on its provider record).
  */
 export type ModelUnavailableReason =
@@ -34,7 +34,7 @@ export type ModelUnavailableReason =
 
 /**
  * Ids pi-ai 1.7.0 dropped, restored in STATIC_CATALOG_ROWS for billing only (model-catalog-data.ts). They still bill
- * at their price when an existing agent names them, but are never offered.
+ * at their original price. Confirmed provider shutdowns take precedence and name their replacement.
  */
 export const RETIRED_MODEL_IDS: ReadonlySet<string> = new Set([
   ...[
@@ -55,15 +55,11 @@ export const RETIRED_MODEL_IDS: ReadonlySet<string> = new Set([
 
 /**
  * Ids the platform's own key cannot use (production audit, 2026-12-01). A tenant's own key may still serve them.
- * OpenAI's chat-latest is refused for the platform's project; Google answers gemini-2.5-flash with a 404 "no longer
- * available to new users... use models/gemini-3.8-flash"; 2.5 Pro and 2.5 Flash-Lite are the same generation and are
- * assumed refused too (not probed).
+ * OpenAI's chat-latest is refused for the platform's project. Keep Flash-Lite separate from retired Flash and Pro.
  */
 export const PLATFORM_KEY_REFUSED_IDS: ReadonlySet<string> = new Set([
   "openai/chat-latest",
-  "gemini/gemini-2.5-flash",
   "gemini/gemini-2.5-flash-lite",
-  "gemini/gemini-2.5-pro",
 ]);
 
 export type PlatformKeyEnv = Pick<

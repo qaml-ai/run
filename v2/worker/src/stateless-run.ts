@@ -8,7 +8,7 @@ import { EGRESS_DEADLINES, readResponseBytesBounded, withDeadline } from "./lib/
 import { composeInstructionsWithLanguage, languageInput } from "./lib/language.ts";
 import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
+import { assertModelNotRetired, concreteModelId, parsePiModelRef, storedModelId } from "./model-ids.ts";
 import {
   addModelUsage, assertModelCostResolved, assertPlatformModelPriced, generationSpendUsd, mergeCostSource,
   owePendingModelCost, refreshGenerationSpend, resolveTenantByokProvider, streamPiModel, wasReasoningRetried,
@@ -174,7 +174,9 @@ export async function executeStatelessRun(
   const profile = (useDefault && !defaultModel) || prefetchedRunLimits === undefined ? await readProfile() : undefined;
   const limits = resolveRunLimits({ run: runLimitsOverride, tenant: prefetchedRunLimits !== undefined ? prefetchedRunLimits : profile?.runLimits });
   const { maxCostUsd: spendLimitUsd, maxOutputTokens } = limits;
-  const model = concreteModelId(useDefault ? defaultModel ?? profile?.effectiveDefaultModel ?? profile?.defaultModel : body.model, env);
+  const model = useDefault
+    ? storedModelId(defaultModel ?? profile?.effectiveDefaultModel ?? profile?.defaultModel, env)
+    : concreteModelId(body.model, env);
   const parsedMaxSteps =
     body.maxSteps !== undefined && body.maxSteps !== null ? Number(body.maxSteps) : Number.NaN;
   const maxSteps = recorded ? recorded.rounds + 1 : Number.isFinite(parsedMaxSteps)
@@ -188,9 +190,8 @@ export async function executeStatelessRun(
   // MONEY: admission, exactly as an agent run (`executeRun`). A BYOK tenant's own key is resolved once here and
   // handed to the model loop, so the run can never fall back to a platform key; a platform-paid run needs a
   // positive balance (a charge may still take it negative: no holds, by policy).
-  const ref = parsePiModelRef(model, env);
-  // Before any key lookup or charge: a retired model is refused (400 model_retired), not run as another.
   assertModelNotRetired(model, env);
+  const ref = parsePiModelRef(model, env);
   let isByok = false;
   let admittedBalanceUsd: number | null = null;
   let prefetchedCredentials: Record<string, ProviderCredentials | null> | undefined;

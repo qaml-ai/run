@@ -237,8 +237,7 @@ export async function executeRun(t: Engine, params: {
   try {
     const cfg = await t.resolveDefaultConfig(config, hints?.defaultModel);
     billingModel = cfg.model;
-    // An agent made before its model was retired: the run fails, on the run, with model_retired and the replacement.
-    // Nothing is sent to the provider, and no other model is used in its place.
+    // A replacement must itself be active. Fail before funding or provider setup if the registry is inconsistent.
     const retirement = retirementOf(cfg.model, t.host.env);
     if (retirement) {
       const err = modelRetiredError(retirement);

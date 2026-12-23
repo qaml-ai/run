@@ -9,6 +9,7 @@
  * `/v2` routes (`internal`), so admission, billing, concurrency slots and validation stay in one place. Reads use the
  * Durable Object stubs of the tenant's own objects. Nothing returned here includes MCP credentials.
  */
+import { modelRetirement } from "../../model-ids.ts";
 import { storeIssuedKey } from "../../teams.ts";
 import { runStateReader } from "../run-state-reader.ts";
 import type { RunStateRead } from "../../agent/runs.ts";
@@ -753,7 +754,7 @@ function imageError(err: unknown, param: string): never {
  */
 async function readInputImages(ctx: Ctx, model: string, images: InputImage[], param: string): Promise<StoredImage[]> {
   if (images.length === 0) return [];
-  const effectiveModel = requestsDefaultModel(model) ? (await ctx.tenant.getMe()).defaultModel : model;
+  const effectiveModel = requestsDefaultModel(model) ? (await ctx.tenant.getMe()).defaultModel : modelRetirement(model)?.replacement ?? model;
   const providers = await ctx.tenant.listProviders().catch(() => []);
   const declared = Object.fromEntries(providers.map((p) => [p.provider, p.models]));
   const accepts = modelImageInput(effectiveModel, ctx.env, declared);
@@ -1210,7 +1211,8 @@ async function buildSessionDoc(
     const stored = prefetched.agent !== undefined ? prefetched.agent : await docGet(ctx, KIND_AGENT, body.agent_id);
     if (!stored) throw notFound("agent", body.agent_id);
     const agent = stored as AgentDoc;
-    base = agent.config;
+    const retired = modelRetirement(camelModel(agent.config.model));
+    base = retired ? { ...agent.config, model: retired.replacement } : agent.config;
     baseSecrets = await openSecrets(ctx, agent.sealed);
     agentId = agent.id;
     agentNameValue = agent.name;
@@ -1228,8 +1230,7 @@ async function buildSessionDoc(
     config = applied.config;
     secrets = applied.secrets;
   }
-  // A stored agent saved before its model was retired: the session is refused (model_retired, with the
-  // replacement) before it exists, not created to fail on its first turn.
+  // Validate after applying explicit session overrides.
   requireModel(config.model, body.agent_id !== undefined ? "agent_id" : "agent.model");
   const memoryStoreIds = memoryStoreIdsFromTools(config.tools);
   if (memoryStoreIds.length > 0 && !opts?.imported) {

@@ -481,6 +481,16 @@ describe("Native /v2/swarms API and builtins: ['swarm'] leader tools", () => {
     const beforeList = await api<{ swarms: Array<{ id: string }> }>("GET", "/v2/swarms?limit=100");
     const beforeCount = beforeList.body.swarms.length;
 
+    for (const request of [
+      { target: { config: { model: "openai/gpt-5-nano" } }, items: ["x"] },
+      { items: [{ prompt: "x", target: { definition: "scorer", model: "openai/gpt-5-nano" } }] },
+    ]) {
+      const retired = await api<{ error: { code: string; replacement: string } }>("POST", "/v2/swarms", request);
+      assert.equal(retired.status, 400);
+      assert.equal(retired.body.error.code, "model_retired");
+      assert.equal(retired.body.error.replacement, "openai/gpt-6-luna");
+    }
+
     const badProviders = await api("POST", "/v2/swarms", {
       target: { config: { model: "mock/echo", webProviders: { order: ["unknown"] } } },
       items: ["x"],
@@ -529,7 +539,7 @@ describe("Native /v2/swarms API and builtins: ['swarm'] leader tools", () => {
       "POST",
       "/v2/swarms",
       {
-        target: { config: { model: "openai/gpt-5", builtins: [] } },
+        target: { config: { model: "openai/gpt-6-luna", builtins: [] } },
         items: ["should-fail-402"],
       },
       brokeKey,

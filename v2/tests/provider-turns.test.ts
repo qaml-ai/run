@@ -13,14 +13,14 @@ import { classifyProviderError } from "../worker/src/pi/provider-errors.ts";
 
 const task: Message = { role: "user", content: "test", timestamp: 1 };
 const routes = {
-  openai: [responses, "openai-responses", "gpt-5"],
-  azure: [azure, "azure-openai-responses", "gpt-5"],
-  "openai-codex": [codex, "openai-codex-responses", "gpt-5"],
-  deepseek: [chat, "openai-completions", "deepseek-reasoner"],
+  openai: [responses, "openai-responses", "gpt-6-luna"],
+  azure: [azure, "azure-openai-responses", "gpt-6-luna"],
+  "openai-codex": [codex, "openai-codex-responses", "gpt-6-luna"],
+  deepseek: [chat, "openai-completions", "deepseek-flash"],
   openrouter: [chat, "openai-completions", "test/model"],
   anthropic: [anthropic, "anthropic-messages", "claude-sonnet-5-5"],
   "amazon-bedrock": [anthropic, "anthropic-messages", "claude-sonnet-5-5"],
-  gemini: [google, "google-generative-ai", "gemini-2.5-pro"],
+  gemini: [google, "google-generative-ai", "gemini-2.5-flash-lite"],
 } as const;
 type Route = keyof typeof routes;
 type Frame = Record<string, unknown>;

@@ -7,7 +7,7 @@ import { randomId } from "../crypto.ts";
 import { assertScope } from "../lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "../ops-metadata.ts";
 import { STARTER_CREDIT_MODEL, isInternalBilling, isStarterCreditModel } from "../starter-credit.ts";
-import { expandModelAlias } from "../model-ids.ts";
+import { retirementOf, storedModelId } from "../model-ids.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { BLOCK_ALERT_INTERVAL_MS, computeFundingHeadroom, fundingWarnings, isConfiguredFirstPartyTenant, type FundingHeadroom } from "../funding-guard.ts";
@@ -71,7 +71,7 @@ export function readStarterCredit(t: Tenant) {
   ).toArray()[0];
   return row ? {
     grantedUsd: row.granted_usd, usedUsd: row.used_usd,
-    remainingUsd: roundUsd(Math.max(0, row.granted_usd - row.used_usd)), allowedModel: row.allowed_model,
+    remainingUsd: roundUsd(Math.max(0, row.granted_usd - row.used_usd)), allowedModel: retirementOf(row.allowed_model) ? STARTER_CREDIT_MODEL : row.allowed_model,
   } : null;
 }
 
@@ -91,11 +91,13 @@ export function starterModelSettings(t: Tenant, profile: TenantProfile, workerDe
   const starter = readStarterCredit(t);
   const starterCreditUsd = starter?.remainingUsd ?? 0;
   const starterCreditModel = starter?.allowedModel ?? STARTER_CREDIT_MODEL;
-  const platformDefaultModel = expandModelAlias("camelrun/default", { DEFAULT_MODEL: workerDefault });
-  const defaultModel = profile.defaultModel
-    ? expandModelAlias(profile.defaultModel, { DEFAULT_MODEL: workerDefault })
+  const env = { DEFAULT_MODEL: workerDefault };
+  const platformDefaultModel = storedModelId("camelrun/default", env);
+  const accountDefaultModel = retirementOf(profile.defaultModel, env)?.replacement ?? profile.defaultModel;
+  const defaultModel = accountDefaultModel
+    ? storedModelId(accountDefaultModel, env)
     : starterOnly(t, profile, starterCreditUsd) ? starterCreditModel : platformDefaultModel;
-  return { starterCreditUsd, starterCreditModel, defaultModel, accountDefaultModel: profile.defaultModel, platformDefaultModel };
+  return { starterCreditUsd, starterCreditModel, defaultModel, accountDefaultModel, platformDefaultModel };
 }
 
 // ---- Costs settled after the response (P4): a cost_reported model's response without usage.cost ----

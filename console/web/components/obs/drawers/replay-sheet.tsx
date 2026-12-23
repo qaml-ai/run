@@ -14,6 +14,7 @@ import { Textarea } from "@/components/ui/textarea";
 import type { BuiltinSuite } from "@/lib/api";
 import { startReplay, useReplayPoints } from "@/lib/client/replay";
 import type { SessionDetail } from "@/lib/client/types";
+import { modelForDraft } from "@/lib/default-model";
 import { openDrawer } from "@/lib/drawers";
 import { sameItems } from "@/lib/utils";
 
@@ -31,7 +32,8 @@ export function ReplaySheet({ session, runId, close }: { session: SessionDetail;
   const selected = turn || String(choices?.[0]?.turn ?? "");
   const [replaceInstructions, setReplaceInstructions] = useState(false);
   const [instructions, setInstructions] = useState("");
-  const [model, setModel] = useState(session.model);
+  const startModel = modelForDraft(session.model);
+  const [model, setModel] = useState(startModel);
   const [builtins, setBuiltins] = useState(session.builtins as BuiltinSuite[]);
   const [extra, setExtra] = useState("");
   const [trials, setTrials] = useState("1");
@@ -40,7 +42,7 @@ export function ReplaySheet({ session, runId, close }: { session: SessionDetail;
   const [error, setError] = useState<string>();
   const overrides = {
     ...(replaceInstructions && { instructions }),
-    ...(model !== session.model && { model }),
+    ...(model !== startModel && { model }),
     ...(!sameItems(builtins, session.builtins) && { builtins }),
   };
   const dirty = !!((turn && turn !== String(choices?.[0]?.turn)) || instructions || extra || limit || trials !== "1" || Object.keys(overrides).length);

@@ -53,7 +53,8 @@ Use `[]` to exclude both helpers and all other tools governed by the list, or `n
   `502 decision_answer_missing` (in a batch, that item's `error.code`); its tokens are still billed. No answer is
   ever filled in with a default or uniform probabilities.
 - **Cost.** Three questions about a short message use about 450 tokens. On Workers AI, that costs about $0.00011
-  on Clef 2 or $0.00002 on Jev. The same decision costs about $0.0003 on `openai/gpt-4.1-mini` ($0.40/$1.60 per million tokens, plus its prompt and JSON output).
+  on Clef 2 or $0.00002 on Jev. On a chat model such as `openai/gpt-6-luna`, the prompt and JSON output
+  also count. Check `costUsd` on the response.
 
 ## Extract values in v2 agent codemode
 

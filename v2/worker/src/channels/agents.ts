@@ -3,7 +3,7 @@ import { resolveAgentPolicy } from "../lib/agent-policy.ts";
 import { openConfigHeaders } from "../lib/tool-header-seal.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultKeys } from "../crypto.ts";
 import { languageInput } from "../lib/language.ts";
-import { concreteModelId } from "../model-ids.ts";
+import { retirementOf, storedModelId } from "../model-ids.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { normalizeWebProviders, extractApiError, type AgentUpsertInput, type Env } from "../types.ts";
@@ -71,6 +71,9 @@ export async function ensureChannelAgent(
   // The channel's header values are stored sealed (V2-L16); the agent gets them opened and seals its own copy.
   channelCfg = await openConfigHeaders(env, channel.tenantId, channelCfg);
   const config: AgentUpsertInput = { ...defCfg, ...channelCfg };
+  // Deliveries re-apply saved settings as a new agent upsert. Leave the source rows and live aliases intact.
+  const retired = retirementOf(config.model);
+  if (retired) config.model = retired.replacement;
   // Every delivery applies the definition and channel's policy in full: a field neither sets is cleared, as the
   // fields below are.
   const resolved = resolveAgentPolicy(env, defCfg, channelCfg);
@@ -92,7 +95,7 @@ export async function ensureChannelAgent(
   const adoptDefault = followsDefault && existing?.model !== "camelrun/default";
   let model = config.model;
   if (followsDefault) {
-    model = adoptDefault ? concreteModelId((await tenantStub.getMe()).defaultModel, env) : undefined;
+    model = adoptDefault ? storedModelId((await tenantStub.getMe()).defaultModel, env) : undefined;
   }
   // Files tools provision a workspace lazily. Keep it on later deliveries unless the channel or definition
   // explicitly selects (or clears) a repo.

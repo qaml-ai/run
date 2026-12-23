@@ -31,7 +31,7 @@ import {
 } from "../lib/child-collect.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { assertWorkflowModelAvailable, createWorkflowModelLookup } from "../lib/workflow-models.ts";
-import { concreteModelId, parsePiModelRef } from "../model-ids.ts";
+import { parsePiModelRef, storedModelId } from "../model-ids.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { assertMayRunDefinitionWorkers } from "./definition-access.ts";
 import {
@@ -1162,8 +1162,8 @@ export function createWorkflowExecutionController(
       }
       const cachedDefaultModel = await modelLookup.getDefaultModel();
       const hostConcreteModel = requestsDefaultModel(cfg.model)
-        ? concreteModelId(cachedDefaultModel, t.env)
-        : concreteModelId(cfg.model, t.env);
+        ? storedModelId(cachedDefaultModel, t.env)
+        : storedModelId(cfg.model, t.env);
       const effectiveModel = requestedModel
         ? await assertWorkflowModelAvailable(requestedModel, modelLookup, cfg.keyScope ?? null)
         : hostConcreteModel;
@@ -1464,8 +1464,8 @@ export function createWorkflowExecutionController(
         const cachedDefaultModel = await modelLookup.getDefaultModel();
         const concreteModelFor = (rawModel: string | undefined | null): string =>
           requestsDefaultModel(rawModel)
-            ? concreteModelId(cachedDefaultModel, t.env)
-            : concreteModelId(rawModel ?? undefined, t.env);
+            ? storedModelId(cachedDefaultModel, t.env)
+            : storedModelId(rawModel ?? undefined, t.env);
         let stepModel: string;
         if (normTarget.kind === "config") {
           const explicitModel = opts.model ?? normTarget.config.model;

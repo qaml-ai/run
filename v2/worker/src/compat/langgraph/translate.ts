@@ -298,7 +298,7 @@ export function slugPart(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "x";
 }
 
-/** `anthropic:claude-sonnet-4-5` (init_chat_model) -> `anthropic/claude-sonnet-4-5`. */
+/** `anthropic:claude-sonnet-5-5` (init_chat_model) -> `anthropic/claude-sonnet-5-5`. */
 export function translateModel(raw: unknown, modelMap: Record<string, string>): string | undefined {
   const name = str(raw) ?? (isObj(raw) ? str(raw.model) ?? str(raw.model_name) ?? str(raw.name) : undefined);
   if (!name) return undefined;

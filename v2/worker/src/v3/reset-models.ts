@@ -1,6 +1,7 @@
 import { getAgentStub } from "../agent/shared.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { mapWithConcurrency } from "../lib/reliable.ts";
+import { retirementOf } from "../model-ids.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { callTenantRpcOrPending, type getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type Env } from "../types.ts";
@@ -34,7 +35,7 @@ export async function resetSessionModels(env: Env, tenant: ReturnType<typeof get
     try {
       const selected = typeof target === "string" ? target.trim() : "";
       const follow = requestsDefaultModel(selected);
-      const result = await getAgentStub(env, id).updateModelIfIdle(follow ? defaultModel : selected, model, undefined, follow);
+      const result = await getAgentStub(env, id).updateModelIfIdle(follow ? defaultModel : retirementOf(selected)?.replacement ?? selected, model, undefined, follow);
       if (result.changed) switched++;
       else skips.push({ id, reason: "already_default" });
     } catch (error) {

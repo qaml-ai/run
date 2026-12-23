@@ -1,6 +1,6 @@
 /**
  * Models their provider retired (PROVIDER_RETIRED_MODELS): listed unavailable with their replacement, refused with
- * `400 model_retired` wherever a model is named, never sent to the provider, never replaced by another model, and
+ * `400 model_retired` wherever a model is named, never sent to the provider, and
  * still priced for usage already recorded on them. The HTTP surfaces (native API, both facades, an existing agent's
  * run) are in retired-models-e2e.test.ts.
  */
@@ -14,6 +14,7 @@ import {
   v2ModelCatalog,
 } from "../worker/src/model-catalog-data.ts";
 import { assertModelNotRetired, modelUnavailableReason, retirementOf } from "../worker/src/model-availability.ts";
+import { aliasTargetRetirement, storedModelId } from "../worker/src/model-ids.ts";
 import { camelModelFor, normalizeModel } from "../worker/src/compat/anthropic/mapping.ts";
 import { requireModel } from "../worker/src/compat/openai/mapping.ts";
 import { mapV1Model } from "../worker/src/v1-migration-plan.ts";
@@ -30,6 +31,16 @@ const RETIRED_CATALOG_IDS = [
   "anthropic/claude-sonnet-4-0",
   "anthropic/claude-sonnet-4-5",
   "anthropic/claude-sonnet-4-5-20250929",
+  "openai/gpt-5-nano", "openai/gpt-5", "openai/gpt-5-mini", "openai/gpt-5-pro", "openai/o3", "openai/o3-pro",
+  "openai/gpt-4", "openai/gpt-4-turbo", "openai/gpt-4.1-nano", "openai/gpt-4o-2024-05-13", "openai/gpt-5-chat-latest",
+  "openai/o1", "openai/o1-pro", "openai/o3-mini", "openai/o4-mini",
+  "gemini/gemini-2.5-computer-use-preview-10-2025", "gemini/gemini-3.1-flash-lite-preview",
+  "gemini/gemini-4-argon", "gemini/gemini-2.5-flash", "gemini/gemini-2.5-pro",
+  "azure/o1", "azure/o1-pro", "azure/o3", "azure/o3-pro", "azure/o3-mini", "azure/o4-mini",
+  "azure/gpt-4", "azure/gpt-4-turbo", "azure/gpt-5-chat-latest",
+  "openrouter/openai/gpt-5-pro", "openrouter/openai/o3", "openrouter/openai/o3-pro",
+  "openrouter/openai/gpt-3.5-turbo-0613", "openrouter/openai/gpt-3.5-turbo-16k",
+  "openrouter/google/gemini-2.5-flash", "openrouter/google/gemini-2.5-pro", "openrouter/x-ai/grok-build-0.1",
 ];
 
 const PLATFORM_ENV = { ANTHROPIC_API_KEY: "k", OPENAI_API_KEY: "k", OPENROUTER_API_KEY: "k" } as never;
@@ -64,6 +75,14 @@ test("the retirement marker: Haiku 3.5 and the other Claude API retirements, eac
   // Other providers keep their own schedules: Bedrock's and OpenRouter's Claude ids are not marked.
   assert.equal(modelRetirement("openrouter/anthropic/claude-sonnet-4.5"), undefined);
   assert.equal(modelRetirement("amazon-bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0"), undefined);
+  // OpenAI shut GPT-5 nano down on 2026-12-11 (404 "has been deprecated"); Azure serves it until 2027-02-09.
+  for (const id of ["openai/gpt-5-nano", "openai/gpt-5-nano-2025-08-07"]) {
+    assert.deepEqual([modelRetirement(id)?.retiredOn, modelRetirement(id)?.replacement, modelRetirement(id)?.retiredBy],
+      ["2026-12-11", "openai/gpt-6-luna", "OpenAI"], id);
+  }
+  assert.equal(retirementOf("gpt-5-nano")?.id, "openai/gpt-5-nano", "a bare OpenAI id resolves to openai/");
+  assert.equal(modelRetirement("azure/gpt-5-nano"), undefined);
+  assert.equal(modelRetirement("openai/gpt-6-luna"), undefined);
   // Every replacement is a catalogued model that is not itself retired.
   for (const r of PROVIDER_RETIRED_MODELS) {
     assert.ok(lookupCatalogModel(r.replacement), `${r.id}: replacement ${r.replacement} is catalogued`);
@@ -76,13 +95,24 @@ test("retired models are listed unavailable (model_retired) whatever keys the te
     const m = lookupCatalogModel(id);
     assert.ok(m, `${id} keeps its catalog row`);
     assert.equal(modelUnavailableReason(m, PLATFORM_ENV, new Set(), null), "model_retired", id);
-    assert.equal(modelUnavailableReason(m, PLATFORM_ENV, new Set(["anthropic"]), null), "model_retired", `${id} (BYOK)`);
-    assert.equal(modelUnavailableReason(m, PLATFORM_ENV, new Set(["anthropic"]), "scope-a"), "model_retired", `${id} (scope)`);
+    assert.equal(modelUnavailableReason(m, PLATFORM_ENV, new Set([m.provider]), null), "model_retired", `${id} (BYOK)`);
+    assert.equal(modelUnavailableReason(m, PLATFORM_ENV, new Set([m.provider]), "scope-a"), "model_retired", `${id} (scope)`);
   }
   // Exactly the marked rows, nothing else in the catalog.
   const listedRetired = v2ModelCatalog().filter((m) => modelUnavailableReason(m, PLATFORM_ENV, new Set(), null) === "model_retired").map((m) => m.id).sort();
   assert.deepEqual(listedRetired, [...RETIRED_CATALOG_IDS].sort());
   assert.equal(modelUnavailableReason(lookupCatalogModel(HAIKU_55)!, PLATFORM_ENV, new Set(), null), undefined);
+});
+
+test("historical Azure GPT-4 and GPT-5 Chat rows cannot bypass the picker via saved or explicit IDs", () => {
+  for (const id of ["azure/gpt-4", "azure/gpt-4-turbo", "azure/gpt-5-chat-latest"]) {
+    assert.equal(modelPriceStatus(id), "priced");
+    assert.equal(storedModelId(id), "azure/gpt-5.6-sol");
+    assert.throws(() => assertModelNotRetired(id), (e) => isModelRetired(e, "azure/gpt-5.6-sol"));
+  }
+  assert.equal(aliasTargetRetirement("azure", "gpt-4"), undefined, "deployment names are chosen by the tenant");
+  assert.equal(storedModelId("azure/gpt-5.2-chat"), "azure/gpt-5.6-sol");
+  assert.equal(storedModelId("azure/gpt-4.1-nano"), "azure/gpt-4.1-nano", "Azure has a different schedule");
 });
 
 test("historical usage on a retired model keeps its price", () => {
@@ -114,7 +144,7 @@ test("model_retired names the replacement; aliases and bare ids resolve as a run
   assert.doesNotThrow(() => assertModelNotRetired(HAIKU_55));
   assert.doesNotThrow(() => assertModelNotRetired("camelrun/default"));
   assert.doesNotThrow(() => assertModelNotRetired(undefined));
-  assert.doesNotThrow(() => assertModelNotRetired("gpt-5"), "a model with no provider is refused elsewhere, with its own error");
+  assert.doesNotThrow(() => assertModelNotRetired("unknown-bare-id"), "a model with no provider is refused elsewhere, with its own error");
   assert.equal(retirementOf("google/gemini-3.5-flash"), undefined);
   // The error survives an RPC hop (enhanced_error_serialization keeps own fields).
   const err = new ApiError(400, "model_retired", HAIKU_MESSAGE, { replacement: HAIKU_55 });
@@ -190,4 +220,23 @@ test("no request is ever made to a retired model, and none to another model in i
     // drain
   }
   assert.equal(sentModel, "claude-haiku-5-5");
+});
+
+test("retired provider models are excluded for platform, BYOK and scoped callers without changing historical prices", () => {
+  for (const [id, replacement, cost] of [
+    ["openai/gpt-5", "openai/gpt-6.2-sol", 11.25],
+    ["openai/gpt-5-mini", "openai/gpt-6.1-terra", 2.25],
+    ["openai/gpt-5-nano", "openai/gpt-6-luna", 0.45],
+    ["openai/gpt-5-pro", "openai/gpt-6.2-sol", 135],
+    ["openai/o3", "openai/gpt-6.2-sol", 10],
+    ["openai/o3-pro", "openai/gpt-6.2-sol", 100],
+    ["gemini/gemini-2.5-flash", "gemini/gemini-3.5-flash-lite", 2.8],
+    ["gemini/gemini-4-argon", "gemini/gemini-4-carbon", 24],
+  ] as const) {
+    const row = lookupCatalogModel(id)!;
+    assert.equal(modelUnavailableReason(row, PLATFORM_ENV, new Set([row.provider]), "scoped"), "model_retired", id);
+    assert.equal(retirementOf(row.modelId)?.replacement, replacement, id);
+    assert.throws(() => assertModelNotRetired(id), (e) => isModelRetired(e, replacement));
+    assert.equal(Math.round(calculatePiCostUsd(id, 100_000, 100_000) * 1e6), cost * 100_000, id);
+  }
 });

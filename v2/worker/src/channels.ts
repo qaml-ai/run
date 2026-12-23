@@ -16,6 +16,7 @@ import { processHttpInbound } from "./channels/http-inbound.ts";
 import { normalizeDeclaredSettings, sharedBeyondOwner } from "./channels/channel-do-pure.ts";
 import { extractApiError } from "./types.ts";
 import { refuseGitHubRepos } from "./lib/github-repos.ts";
+import { assertModelNotRetired } from "./model-ids.ts";
 import { DEFAULT_LIMITS, EMAIL_DEFAULT_LIMITS, type ChannelAccess, type ChannelLimits, type ChannelRuntimeConfig } from "./channels/types.ts";
 
 export type { ChannelView };
@@ -542,6 +543,7 @@ export async function createChannelRecord(
   }
   // Before any route or webhook is registered: a refused config leaves nothing behind.
   refuseGitHubRepos(input.agentConfig, "a channel's agentConfig");
+  assertModelNotRetired(input.agentConfig?.model);
   const resolved = resolveKind(input);
   const origin = channelPublicOrigin(env, originOrRequest);
   const tenantStub = getTenantStub(env, tenantId);
@@ -651,6 +653,7 @@ export async function updateChannelRecord(
     }
   }
   refuseGitHubRepos(input.agentConfig, "a channel's agentConfig");
+  assertModelNotRetired(input.agentConfig?.model);
   const save = async (adapterRecord?: ChannelAdapterRecord, options: { silent?: boolean } = {}) => {
     const channel = adapterRecord || env.CHANNEL_DO ? getChannelStub(env, channelId) : undefined;
     if (secret !== undefined) {

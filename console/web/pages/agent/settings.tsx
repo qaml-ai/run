@@ -21,7 +21,7 @@ import { EmptyCell } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError, useApi, type AccountSettings, type AgentDetail } from "@/lib/api";
 import { agentPath } from "@/lib/config-changes";
-import { FOLLOW_DEFAULT, useAccountDefault } from "@/lib/default-model";
+import { FOLLOW_DEFAULT, modelForDraft, useAccountDefault } from "@/lib/default-model";
 import { formatDate } from "@/lib/format";
 import { providerName } from "@/lib/providers";
 import { Link } from "@/lib/router";
@@ -90,7 +90,7 @@ export function AgentSettings({ agent, sessionConfig, draft, onDraftChange, onSa
   };
 
   const instructions = draft.instructions ?? agent.instructions;
-  const model = draft.model ?? agent.model;
+  const model = draft.model ?? modelForDraft(agent.model);
   const builtins = draft.builtins ?? agent.builtins;
   const spendLimit = draft.spendLimit ?? amountText(agent.spendLimitUsd);
 

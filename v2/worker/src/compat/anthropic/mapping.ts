@@ -345,6 +345,17 @@ export function assertManagedModelNotRetired(modelId: string): void {
   if (retirement) throw modelRetiredError(retirement);
 }
 
+/** Resolve saved versions for new sessions and deployment checks. Validate explicit overrides separately. */
+export function withActiveStoredModel(agent: Json): Json {
+  const model = agent.model as Json | undefined;
+  if (typeof model?.id !== "string") return agent;
+  const direct = !model.id.includes("/");
+  const retired = modelRetirement(direct ? `anthropic/${model.id}` : model.id);
+  if (!retired) return agent;
+  const id = direct ? retired.replacement.slice("anthropic/".length) : retired.replacement;
+  return { ...agent, model: { ...model, id } };
+}
+
 export function normalizeModel(raw: unknown): Json {
   if (typeof raw === "string" && raw.trim()) {
     assertManagedModelNotRetired(raw.trim());

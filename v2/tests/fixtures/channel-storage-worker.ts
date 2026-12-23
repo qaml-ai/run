@@ -91,6 +91,13 @@ export class ChannelStorageTenant extends TenantDO {
   async expireDeliveries() {
     this.ctx.storage.sql.exec("UPDATE channel_deliveries SET created_at = 0");
   }
+
+  async pinLegacyChannelModel(id: string, model: string) {
+    this.ctx.storage.sql.exec(
+      "UPDATE channels SET agent_config_json = json_set(agent_config_json, '$.model', ?2) WHERE id = ?1 RETURNING id",
+      id, model,
+    ).one();
+  }
 }
 
 export default {
@@ -103,7 +110,7 @@ export default {
     const agentStub = (id: string) => env.AGENT_DO.getByName(id) as unknown as RpcStub<ScheduleStorageAgent>;
     const body = await request.json<{
       id: string; tenantId: string; key: string; secret?: string; webhookSettings?: ChannelWebhookSettings;
-      agentId: string; repoId: string; branch: string;
+      agentId: string; repoId: string; branch: string; model: string; agentConfig?: { model: string };
     }>();
     try {
       if (action.startsWith("schedule-")) {
@@ -137,6 +144,8 @@ export default {
           }));
         }
         case "channel-config": return Response.json(await agentStub(body.agentId).readStoredConfig());
+        case "pin-channel-model": await stub.pinLegacyChannelModel(body.id, body.model); return Response.json(null);
+        case "channel-update": return Response.json(await stub.updateChannel(body.id, { agentConfig: body.agentConfig }));
         case "seed": await stub.seedLegacyChannel(body.id); return Response.json(null);
         case "init": return Response.json(await stub.initTenant({
           tenantId: name, name, keyId: "test-key", keyPrefix: "test", keyHash: "test-hash",

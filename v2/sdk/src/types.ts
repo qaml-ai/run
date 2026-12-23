@@ -893,6 +893,8 @@ export interface ModelInfo {
   pricingNote?: string;
   pricingUrl?: string;
   unavailableReason?: string;
+  retiredOn?: string;
+  replacement?: string;
   [key: string]: unknown;
 }
 export interface ListModelsOptions { provider?: string; includeUnavailable?: boolean; keyScope?: string; }

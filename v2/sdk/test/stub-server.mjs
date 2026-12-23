@@ -104,6 +104,7 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
         { id: "azure/gpt-6.1-terra", provider: "azure", available: true },
         { id: "openrouter/meta/muse-ember", provider: "openrouter", available: true },
         { id: "anthropic/claude-stub", provider: "anthropic", available: false, unavailableReason: "provider_key_missing" },
+        { id: "openai/gpt-5-nano", provider: "openai", available: false, unavailableReason: "model_retired", retiredOn: "2026-12-11", replacement: "openai/gpt-6-luna" },
       ];
       const provider = url.searchParams.get("provider");
       const include = url.searchParams.get("include") === "unavailable";

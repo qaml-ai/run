@@ -139,7 +139,7 @@ function TypeSection() {
     ["Meta · 13/18 muted", <p className="text-muted-foreground text-[13px]/[18px]">$1.67 spent this month</p>],
     ["Caption · 12/16 muted", <p className="text-muted-foreground text-xs/4">Days are UTC.</p>],
     ["Eyebrow, table head, badge · Silkscreen 10", <p className="text-muted-foreground text-[10px] tracking-[0.18em] uppercase" style={PIXEL_STYLE}>Last active</p>],
-    ["Code and ids · Geist Mono 13/20", <p className="font-mono text-[13px]/5">anthropic/claude-sonnet-4-5</p>],
+    ["Code and ids · Geist Mono 13/20", <p className="font-mono text-[13px]/5">anthropic/claude-sonnet-5-5</p>],
     ["Figures · Geist Mono 24/32", <p className="font-mono text-2xl/8 font-medium tabular-nums">{formatUsd(47.83)}</p>],
   ];
   return (
@@ -241,10 +241,10 @@ function ButtonSection() {
 }
 
 const MODELS: Model[] = [
-  ["anthropic", "claude-sonnet-4-5", 3, 15, true], ["anthropic", "claude-opus-4-1", 15, 75, true], ["anthropic", "claude-haiku-4-5", 1, 5, true],
-  ["openai", "gpt-5", 1.25, 10, true], ["openai", "gpt-5-mini", 0.25, 2, true],
-  ["gemini", "gemini-2.5-flash", 0.3, 2.5, true],
-  ["xai", "grok-4", 3, 15, false], ["mistral", "mistral-large-latest", 2, 6, false],
+  ["anthropic", "claude-sonnet-5-5", 2, 10, true], ["anthropic", "claude-opus-5-5", 4, 20, true], ["anthropic", "claude-haiku-4-5", 1, 5, true],
+  ["openai", "gpt-6.2-sol", 2, 10, true], ["openai", "gpt-6.1-terra", 1, 5, true],
+  ["gemini", "gemini-3.5-flash-lite", 0.3, 2.5, true],
+  ["xai", "grok-4.5", 2, 6, false], ["mistral", "mistral-large-latest", 2, 6, false],
 ].map(([provider, modelId, input, output, available]) => ({
   id: `${provider}/${modelId}`, provider: provider as string, modelId: modelId as string, input: ["text"],
   cost: { input: input as number, output: output as number }, available: available as boolean,
@@ -260,9 +260,9 @@ const ANSWER_OPTIONS: DefinitionOption[] = [
 
 function FieldSection() {
   const [sizeDraft, setSizeDraft] = useState<SizeDraft>();
-  const [model, setModel] = useState("anthropic/claude-sonnet-4-5");
+  const [model, setModel] = useState("anthropic/claude-sonnet-5-5");
   const [empty, setEmpty] = useState("");
-  const [required, setRequired] = useState("openai/gpt-5");
+  const [required, setRequired] = useState("openai/gpt-6.2-sol");
   const [answers, setAnswers] = useState("support");
   return (
     <Section id="fields" title="Fields" note="32px, 13px text (16px on phones so iOS doesn't zoom). Labels are 13px medium; a non-obvious label gets an InfoTip; a field you can leave empty ends its label with “(optional)” and nothing else marks it. Placeholders sit one step lighter than typed text. Advanced names what's inside it.">
@@ -469,7 +469,7 @@ function HelpSection() {
               <HoverCardTrigger href="#help" className="text-[13px] underline underline-offset-4">support-triage</HoverCardTrigger>
               <HoverCardContent>
                 <p className="font-mono text-[13px]">support-triage</p>
-                <p className="text-muted-foreground mt-1 text-[13px]">Last active 2h ago · anthropic/claude-sonnet-4-5</p>
+                <p className="text-muted-foreground mt-1 text-[13px]">Last active 2h ago · anthropic/claude-sonnet-5-5</p>
               </HoverCardContent>
             </HoverCard>
             <DocsLink page="quickstart" />
@@ -506,7 +506,7 @@ function HeaderSection() {
             </>
           }
           meta={[
-            <span key="model" className="font-mono text-xs/5">anthropic/claude-sonnet-4-5</span>,
+            <span key="model" className="font-mono text-xs/5">anthropic/claude-sonnet-5-5</span>,
             <span key="def">from <RefLink to="agents/support-agent">support-agent</RefLink></span>,
           ]}
           tabs={
@@ -540,9 +540,9 @@ const AGENT_ACTIONS = [
 ];
 
 const AGENTS = [
-  { key: "support-triage", reply: "Tagged 4 tickets and drafted replies for the two refunds.", running: true, model: "anthropic/claude-sonnet-4-5", definition: "triage", ago: 4 * 60_000 },
-  { key: "invoice-extractor", reply: "Extracted 12 line items from INV-2207.pdf.", running: false, model: "openai/gpt-5-mini", definition: null, ago: 2 * 3600_000 },
-  { key: "weekly-digest", reply: "This week: 38 merged PRs, 3 incidents, all resolved.", running: false, model: "gemini/gemini-2.5-flash", definition: "digest", ago: 3 * 86400_000 },
+  { key: "support-triage", reply: "Tagged 4 tickets and drafted replies for the two refunds.", running: true, model: "anthropic/claude-sonnet-5-5", definition: "triage", ago: 4 * 60_000 },
+  { key: "invoice-extractor", reply: "Extracted 12 line items from INV-2207.pdf.", running: false, model: "openai/gpt-6.1-terra", definition: null, ago: 2 * 3600_000 },
+  { key: "weekly-digest", reply: "This week: 38 merged PRs, 3 incidents, all resolved.", running: false, model: "gemini/gemini-3.5-flash-lite", definition: "digest", ago: 3 * 86400_000 },
 ];
 
 function SurfaceSection() {
@@ -575,7 +575,7 @@ function SurfaceSection() {
             <CardDescription>By spend, last 30 days.</CardDescription>
           </CardHeader>
           <CardContent className="grid gap-2">
-            {[["anthropic/claude-sonnet-4-5", 18.9], ["openai/gpt-5-mini", 9.12], ["gemini/gemini-2.5-flash", 4.07]].map(([id, cost]) => (
+            {[["anthropic/claude-sonnet-5-5", 18.9], ["openai/gpt-6.1-terra", 9.12], ["gemini/gemini-3.5-flash-lite", 4.07]].map(([id, cost]) => (
               <div key={id} className="flex items-baseline justify-between gap-3 text-[13px]">
                 <LineLabel line={{ label: id as string, kind: "model" }} />
                 <span className="font-mono tabular-nums">{formatUsd(cost as number)}</span>
@@ -704,7 +704,7 @@ const client = new CamelRun({
 
 // The agent keeps its history and files between runs.
 const agent = await client.agents.upsert("support-triage", {
-  model: "anthropic/claude-sonnet-4-5",
+  model: "anthropic/claude-sonnet-5-5",
   instructions: "Read new support tickets, tag them and draft a first reply.",
   builtins: ["files", "web_fetch"],
 });

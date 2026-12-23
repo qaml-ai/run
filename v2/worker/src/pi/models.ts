@@ -55,13 +55,13 @@ import { DEFAULT_VM_SIZE, vmUsdPerSecond, type VmSize } from "../lib/vm-size.ts"
 import { lookupJevCost } from "../decision-classifiers.ts";
 import { catalogContextWindow, catalogThinkingLevelMap, declaredModelCatalogBase, lookupCatalogModel, v2ModelCatalog, type ModelCostSpec } from "../model-catalog-data.ts";
 import {
+  aliasTargetRetirement,
+  assertModelNotRetired,
   concreteModelId,
   DEFAULT_MODEL_ID,
   expandModelAlias,
   getProviderLookupCandidates,
   isUnscopedPlatformAzureModel,
-  modelRetiredError,
-  modelRetirement,
   parsePiModelRef,
   PLATFORM_AZURE_MODELS,
   PROVIDER_SECRET_ALIASES,
@@ -354,7 +354,7 @@ export function estimateModelOutputPricePerMillion(rawModel: string, piModel?: M
   return price && price > 0 ? price : null;
 }
 
-/** Pre-run token cost estimate: live/catalog price when known, 0 for `:free`, max live OpenRouter rate (floored at $30/$180) for unpriced/variable OpenRouter models. */
+/** Estimate from the catalog or [OpenRouter pricing](https://openrouter.ai/models), using a conservative ceiling for variable rates. */
 export function estimatePiCostUsd(model: string, inputTokens: number, outputTokens: number): number {
   const resolved = VIRTUAL_MODEL_ALIASES[model] ?? model;
   const status = modelPriceStatus(resolved);
@@ -373,8 +373,7 @@ export function estimatePiCostUsd(model: string, inputTokens: number, outputToke
  * - `priced`: a positive token price (pi-ai, OpenRouter's live table or the static catalog);
  * - `free`: genuinely free, only an `openrouter/...:free` id whose price is 0 in the catalog and live list;
  * - `cost_reported`: any other OpenRouter model priced 0 or variable (`openrouter/auto`, `typesafe/jev-router`,
- *   `openrouter/free`; OpenRouter lists -1): billed what OpenRouter reports charging (`usage.cost`), never $0 at the
- *   catalog price;
+ *   `openrouter/free`; OpenRouter lists -1): billed what OpenRouter reports charging (`usage.cost`);
  * - `unknown`: no price, or a 0 price with no reported cost to bill from. Refused on platform credits.
  */
 export type ModelPriceStatus = "priced" | "free" | "cost_reported" | "unknown";
@@ -1361,8 +1360,7 @@ export function wrapStreamsWithOverrides(
     options?.signal?.throwIfAborted();
     // Last line of defence for every caller (agent turns, compaction, decisions, stateless runs, any fallback a
     // caller listed): a request to a model its provider retired is never made, and nothing is sent in its place.
-    const retirement = modelRetirement(`${model.provider}/${model.id}`);
-    if (retirement) throw modelRetiredError(retirement);
+    assertModelNotRetired(`${model.provider}/${model.id}`);
     const resolved = await resolvePerModel(model);
     options?.signal?.throwIfAborted();
     const nextModel: Model<Api> = resolved.baseUrl
@@ -2046,10 +2044,9 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
   };
   const normScope = options.keyScope?.trim() || null;
   const prefetched = options.prefetchedCredentials ?? {};
+  // Check dated and bare ids even when Pi has already dropped them.
+  assertModelNotRetired(options.rawModel, env);
   const requestedRef = options.rawModel ? parsePiModelRef(options.rawModel, env) : null;
-  // A model its provider retired never gets a request (see also the per-request check in wrapStreamsWithOverrides).
-  const requestedRetirement = requestedRef ? modelRetirement(`${requestedRef.provider}/${requestedRef.modelId}`) : undefined;
-  if (requestedRetirement) throw modelRetiredError(requestedRetirement);
 
   const lookupSecret: ProviderCredentialLookup = async (provider, scope) => {
     if (Object.prototype.hasOwnProperty.call(prefetched, provider)) {
@@ -2301,14 +2298,17 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     const creds = resolveCreds(spec.id, fallbackBaseUrl, spec.envKey, spec.baseUrlOverride);
     const resolveOverride = async (model: Model<Api>) => {
       const { byok, apiKey, baseUrl } = await creds();
+      const target = spec.supportsAliases !== false && byok?.modelAliases && Object.hasOwn(byok.modelAliases, model.id)
+        ? byok.modelAliases[model.id]
+        : undefined;
+      // Old provider records can still name a retired upstream. Change the wire id only, preserving the key and alias.
+      const retired = aliasTargetRetirement(spec.id, target);
+      if (target && !retired && spec.id !== "azure") assertModelNotRetired(`${spec.id}/${target}`);
       return {
         apiKey,
         baseUrl,
         headers: byok?.headers,
-        deploymentName:
-          spec.supportsAliases !== false && byok?.modelAliases && Object.hasOwn(byok.modelAliases, model.id)
-            ? byok.modelAliases[model.id]
-            : undefined,
+        deploymentName: retired ? parsePiModelRef(retired.replacement).modelId : target,
       };
     };
     const streamFor = (api: Api) =>

@@ -967,7 +967,7 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
   });
 
   it("answers a 400 when the session's model takes no images", async () => {
-    const textOnly = await client.beta.agents.create({ name: "Text only", model: "openai/o3-mini" });
+    const textOnly = await client.beta.agents.create({ name: "Text only", model: "deepseek/deepseek-v4-pro" });
     const session = await client.beta.sessions.create({ agent: textOnly.id, environment_id: envId });
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     await assert.rejects(

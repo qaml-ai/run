@@ -9,7 +9,7 @@ import type { Env, ProviderCredentials, StartRunHints } from "../worker/src/type
 const fast = "openrouter/meta/muse-ember";
 const claude = "anthropic/claude-sonnet-5-5";
 const openai = "openai/gpt-4o";
-const google = "google/gemini-2.5-flash";
+const google = "google/gemini-3.5-flash-lite";
 const records: Record<string, ProviderCredentials> = Object.fromEntries(
   ["openai", "anthropic", "openrouter", "gemini"].map(provider => [provider, {
     provider, apiKey: `fixture-${provider}`, baseUrl: `https://${provider}.example.test/v1`, apiStyle: "openai-chat",

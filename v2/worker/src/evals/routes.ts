@@ -10,7 +10,7 @@ import { assertTenantScope } from "../auth.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { redactVerifySpec, restoreVerifySpec } from "../lib/redact.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import { expandModelAlias } from "../model-ids.ts";
+import { assertModelNotRetired, expandModelAlias, retirementOf } from "../model-ids.ts";
 import { modelPriceStatus, warmOpenRouterPrice } from "../pi/models.ts";
 import { createSwarm } from "../swarm/service.ts";
 import type { SwarmItemInput, SwarmWorkerConfig } from "../swarm/types.ts";
@@ -216,7 +216,7 @@ export function evalConfig(state: AgentUpsertInput | AgentConfig, model: string)
     ? { ...state.sandbox, instanceType: state.instanceType }
     : state.sandbox;
   return {
-    model,
+    model: retirementOf(model)?.replacement ?? model,
     instructions: state.instructions,
     ...(state.history?.enabled === false ? { history: state.history } : {}),
     keyScope: state.keyScope ?? null,
@@ -242,6 +242,7 @@ export function evalConfig(state: AgentUpsertInput | AgentConfig, model: string)
 async function assertPriced(env: Env, model: string, tenantDefault: string, what: string): Promise<void> {
   // `camelrun/default` runs the account's default model (swarm/child-runner.ts), so that is the one priced here.
   const concrete = expandModelAlias(requestsDefaultModel(model) ? tenantDefault : model, env);
+  assertModelNotRetired(concrete, env);
   await warmOpenRouterPrice(concrete);
   if (modelPriceStatus(concrete) === "unknown") {
     throw apiError(
@@ -254,7 +255,7 @@ async function assertPriced(env: Env, model: string, tenantDefault: string, what
 function judgeModels(set: EvalSet): string[] {
   const out = new Set<string>();
   for (const c of set.cases) {
-    for (const g of effectiveGraders(set.defaults, c)) if (g.type === "llm") out.add(g.judge.model);
+    for (const g of effectiveGraders(set.defaults, c)) if (g.type === "llm") out.add(retirementOf(g.judge.model)?.replacement ?? g.judge.model);
   }
   return [...out];
 }

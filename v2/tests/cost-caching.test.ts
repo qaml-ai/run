@@ -344,7 +344,7 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
     assert.equal(anthDone.cacheReadTokens, 18_000);
 
     // Gemini: promptTokenCount includes cachedContentTokenCount
-    const gemDone = await runStream("gemini/gemini-2.5-pro", {
+    const gemDone = await runStream("gemini/gemini-3.8-flash", {
       provider: "gemini",
       apiKey: "test-key",
       baseUrl: mockUrl,

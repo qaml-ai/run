@@ -46,12 +46,13 @@ async function editDefinition(detail = json(fresh)) {
 
 it("saves edited instructions alongside the unshown fields from the fresh definition", async () => {
   const requests = await editDefinition();
+  expect(screen.getByLabelText("Model").textContent).toContain("openai/gpt-6.2-sol");
   fireEvent.change(screen.getByLabelText("Instructions"), { target: { value: "Updated" } });
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(requests.map(request => request.method)).toEqual(["GET", "PUT"]);
-  expect(JSON.parse(String(requests[1].body))).toEqual({ ...listed.config, ...unshown, instructions: "Updated" });
+  expect(JSON.parse(String(requests[1].body))).toEqual({ ...listed.config, ...unshown, model: "openai/gpt-6.2-sol", instructions: "Updated" });
 });
 
 it("merges a new sandbox size into the latest agent environment", async () => {

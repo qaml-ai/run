@@ -255,7 +255,7 @@ const notes = await camelrun.map(
 );
 const synthesis = await camelrun.agent(
   `Synthesize these notes:\n${notes.map((n) => n.text).join("\n---\n")}`,
-  { model: "openai/gpt-5" },
+  { model: "openai/gpt-6.2-sol" },
 );
 return synthesis.text;
 ```

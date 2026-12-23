@@ -5,7 +5,15 @@ import {
   type ModelCostTier,
   type V2ModelCatalogEntry,
 } from "./model-catalog-data.ts";
-import { DEFAULT_MODEL_ID, modelRetirement, VIRTUAL_MODEL_ALIASES } from "./model-ids.ts";
+import {
+  aliasTargetRetirement,
+  isRetiredMediaModel,
+  DEFAULT_MODEL_ID,
+  modelRetirement,
+  PROVIDER_SECRET_ALIASES,
+  retirementOf,
+  VIRTUAL_MODEL_ALIASES,
+} from "./model-ids.ts";
 import { modelUnavailableReason, type ModelUnavailableReason } from "./model-availability.ts";
 import { ensureOpenRouterPrices } from "./pi/openrouter-prices.ts";
 import { parsePaginationCursor } from "./tenant/shared.ts";
@@ -26,7 +34,7 @@ export interface V2ModelView extends Omit<V2ModelCatalogEntry, "contextWindow" |
   pricingUrl?: string;
   available: boolean;
   unavailableReason?: ModelUnavailableReason;
-  /** With `unavailableReason: "model_retired"`: the model to move to. camelRun never runs it in this one's place. */
+  /** With `unavailableReason: "model_retired"`: the model to use for new and stored selections. */
   replacement?: string;
   /** With `unavailableReason: "model_retired"`: the day the provider retired it (YYYY-MM-DD). */
   retiredOn?: string;
@@ -90,7 +98,8 @@ export async function listV2Models(
     (exactId !== undefined ? exactId.startsWith("openrouter/") : !providerFilter || providerFilter === "openrouter")
       ? ensureOpenRouterPrices() : Promise.resolve(),
   ]);
-  const configured = new Set(tenantProviders.map((p) => p.provider.toLowerCase()));
+  const targets = new Map(tenantProviders.map((p) => [p.provider.toLowerCase(), p.modelAliases]));
+  const configured = new Set(targets.keys());
 
   // Advertise only fixed aliases that can also be saved as account defaults.
   const aliases = new Map<string, string[]>();
@@ -102,8 +111,13 @@ export async function listV2Models(
   const entries = exactId !== undefined ? catalog.filter(m => m.id === exactId) : catalog;
   const models: V2ModelView[] = entries.map((m) => {
     const names = aliases.get(m.id);
-    const reason = modelUnavailableReason(m, env, configured, keyScope);
-    const retirement = reason === "model_retired" ? modelRetirement(m.id) : undefined;
+    // A tenant can override a catalog row. Match Pi's direct-key-before-legacy-key lookup order.
+    const key = PROVIDER_SECRET_ALIASES[m.provider]?.find((p) => configured.has(p)) ?? m.provider;
+    const catalogReason = modelUnavailableReason(m, env, configured, keyScope);
+    const target = targets.get(key)?.[m.modelId];
+    const retirement = catalogReason === "model_retired" ? modelRetirement(m.id) : aliasTargetRetirement(m.provider, target);
+    const media = target && isRetiredMediaModel(`${m.provider}/${target}`);
+    const reason = retirement ? "model_retired" : media ? "retired" : catalogReason;
     return {
       ...m,
       ...(names ? { aliases: names } : {}),
@@ -115,13 +129,16 @@ export async function listV2Models(
   });
   const seen = new Set(models.map((m) => m.id));
   for (const tp of tenantProviders) {
-    for (const alias of Object.keys(tp.modelAliases ?? {})) {
+    for (const [alias, upstream] of Object.entries(tp.modelAliases ?? {})) {
       const id = `${tp.provider}/${alias}`;
       if ((exactId !== undefined && id !== exactId) || seen.has(id)) continue;
       seen.add(id);
       // A tenant's own alias: listed with what the tenant declared about it (`models`), nothing guessed. Without a
       // declaration it cannot run (model_context_unknown), so it is listed as unavailable.
       const declared = tp.models?.[alias];
+      const retirement = modelRetirement(id) ?? aliasTargetRetirement(tp.provider, upstream);
+      const media = isRetiredMediaModel(id) || isRetiredMediaModel(`${tp.provider}/${upstream}`);
+      const reason = retirement ? "model_retired" : media ? "retired" : !declared ? "context_unknown" : undefined;
       // What the declaration leaves out comes from the Anthropic catalog entry its id ends in, as a run takes it.
       const base = declared ? declaredModelCatalogBase(tp.provider, alias) : undefined;
       models.push({
@@ -133,8 +150,9 @@ export async function listV2Models(
         maxTokens: declared?.maxTokens ?? null,
         input: declared?.input ?? base?.input ?? ["text"],
         cost: null,
-        available: Boolean(declared),
-        ...(declared ? {} : { unavailableReason: "context_unknown" as const }),
+        available: !reason,
+        ...(reason ? { unavailableReason: reason } : {}),
+        ...(retirement ? { replacement: retirement.replacement, retiredOn: retirement.retiredOn } : {}),
       });
     }
   }
@@ -159,7 +177,7 @@ export const MODELS_PAGE_MAX = 100;
 /** The fields an agent needs to pick a model (`cost` is null with `pricingNote` for OpenRouter). */
 export type V2ModelCompactView = Pick<
   V2ModelView,
-  "id" | "aliases" | "provider" | "modelId" | "reasoning" | "contextWindow" | "pricingNote" | "pricingUrl" | "available" | "unavailableReason" | "replacement"
+  "id" | "aliases" | "provider" | "modelId" | "reasoning" | "contextWindow" | "pricingNote" | "pricingUrl" | "available" | "unavailableReason" | "replacement" | "retiredOn"
 > & {
   cost: { input: number; output: number } | null;
 };
@@ -178,6 +196,7 @@ export function compactModelView(m: V2ModelView): V2ModelCompactView {
     available: m.available,
     ...(m.unavailableReason ? { unavailableReason: m.unavailableReason } : {}),
     ...(m.replacement ? { replacement: m.replacement } : {}),
+    ...(m.retiredOn ? { retiredOn: m.retiredOn } : {}),
   };
 }
 
@@ -207,9 +226,10 @@ export async function listV2ModelsPage(
   const [models, me] = await Promise.all([listV2Models(env, tenantId, options), getTenantStub(env, tenantId).getMe()]);
   const page = models.slice(offset, offset + limit);
   const next = offset + page.length;
+  const defaultModel = me.defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID;
   // Metadata first, so a client that clips a long reply still sees the default model and the cursor.
   return {
-    defaultModel: me.defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+    defaultModel: retirementOf(defaultModel, env)?.replacement ?? defaultModel,
     total: models.length,
     ...(next < models.length ? { nextCursor: String(next) } : {}),
     models: options.detail ? page : page.map(compactModelView),

@@ -38,8 +38,9 @@ test("retired billing rows stay priced but are not offered, even with the tenant
   for (const id of ["openai/o1", "openai/o1-pro", "openai/o3-mini", "openai/o4-mini", "openai/gpt-4", "openai/gpt-4-turbo",
     "openai/gpt-4.1-nano", "openai/gpt-4o-2024-05-13", "openai/gpt-5-chat-latest", "openai/gpt-5.3-codex-spark"]) {
     assert.ok(RETIRED_MODEL_IDS.has(id));
-    assert.equal(reason(id), "retired", id);
-    assert.equal(reason(id, PLATFORM_ENV, new Set(["openai"])), "retired", id);
+    const expected = id === "openai/gpt-5.3-codex-spark" ? "retired" : "model_retired";
+    assert.equal(reason(id), expected, id);
+    assert.equal(reason(id, PLATFORM_ENV, new Set(["openai"])), expected, id);
     assert.equal(modelPriceStatus(id), "priced", `${id} still bills`);
   }
 });
@@ -51,16 +52,16 @@ test("ids the platform key is refused for are offered only with the tenant's own
     const provider = id.slice(0, id.indexOf("/"));
     assert.equal(reason(id, PLATFORM_ENV, new Set([provider])), undefined, id);
   }
-  assert.equal(reason("gemini/gemini-2.5-flash"), "not_offered_by_provider");
+  assert.equal(reason("gemini/gemini-2.5-flash-lite"), "not_offered_by_provider");
   assert.equal(reason("gemini/gemini-3.8-flash"), undefined, "Gemini is platform-available");
 });
 
 test("key reasons: tenant key, platform key missing, key scope, providers the platform never serves", () => {
-  assert.equal(reason("openai/gpt-5"), undefined);
-  assert.equal(reason("openai/gpt-5", {} as never), "platform_key_missing");
-  assert.equal(reason("openai/gpt-5", {} as never, new Set(["openai-responses"])), undefined);
-  assert.equal(reason("openai/gpt-5", PLATFORM_ENV, none, "scope-a"), "scope_excludes_platform");
-  assert.equal(reason("openai/gpt-5", PLATFORM_ENV, new Set(["openai"]), "scope-a"), undefined);
+  assert.equal(reason("openai/gpt-6-luna"), undefined);
+  assert.equal(reason("openai/gpt-6-luna", {} as never), "platform_key_missing");
+  assert.equal(reason("openai/gpt-6-luna", {} as never, new Set(["openai-responses"])), undefined);
+  assert.equal(reason("openai/gpt-6-luna", PLATFORM_ENV, none, "scope-a"), "scope_excludes_platform");
+  assert.equal(reason("openai/gpt-6-luna", PLATFORM_ENV, new Set(["openai"]), "scope-a"), undefined);
   const xai = v2ModelCatalog().find((m) => m.provider === "xai");
   assert.ok(xai);
   assert.equal(modelUnavailableReason(xai, PLATFORM_ENV, none, null), "no_tenant_key");

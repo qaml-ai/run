@@ -166,7 +166,7 @@ function help(op?: V3Operation, resource?: string) {
 
 const columns: Record<string, string[]> = {
   files: ["path", "commit", "contentType"],
-  models: ["id", "provider", "aliases", "reasoning", "contextWindow", "available", "unavailableReason"],
+  models: ["id", "provider", "aliases", "reasoning", "contextWindow", "available", "unavailableReason", "retiredOn", "replacement"],
   people: ["id", "aliases", "runsCount", "failedRunsCount", "goalHitsCount"],
   goals: ["slug", "name", "session", "enabled"],
   agents: ["slug", "name", "id", "handoffTools"],

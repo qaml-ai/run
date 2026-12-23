@@ -11,7 +11,7 @@ import { getAgentStub } from "../agent/shared.ts";
 import { isMockModel } from "../lib/runtime-env.ts";
 import { API_ERROR_CODES, type ApiErrorCode } from "../lib/error-codes.ts";
 import { apiError, logEvent, retry, withTimeout } from "../lib/reliable.ts";
-import { concreteModelId, getProviderLookupCandidates } from "../model-ids.ts";
+import { storedModelId, getProviderLookupCandidates } from "../model-ids.ts";
 import { assertPlatformFunds, isInternalBilling, requestsDefaultModel } from "../starter-credit.ts";
 import { ApiError, extractApiError, type ProviderCredentials } from "../types.ts";
 import { abuseControls, ensureAbuseIdentity } from "./abuse.ts";
@@ -348,9 +348,9 @@ async function acquireOrEnqueueInternal(
   }
   const profile = readProfileOrNull(t);
   const runLimits = t.ctx.storage.kv.get<RunLimitsConfig>("runLimits") ?? null;
-  const defaultModel = profile ? starterModelSettings(t, profile).defaultModel : concreteModelId("camelrun/default", t.env);
+  const defaultModel = profile ? starterModelSettings(t, profile).defaultModel : storedModelId("camelrun/default", t.env);
   const requestedModel = typeof input.model === "string" ? input.model.trim() || null : null;
-  const effectiveModel = requestsDefaultModel(requestedModel) ? defaultModel : concreteModelId(requestedModel!, t.env);
+  const effectiveModel = requestsDefaultModel(requestedModel) ? defaultModel : storedModelId(requestedModel!, t.env);
   const keyScope = input.keyScope?.trim() || null;
   const ttlMs = input.ttlMs ?? ADMISSION_SLOT_TTL_MS;
 
@@ -628,7 +628,7 @@ function checkQueuedEntryFundingSync(
   if (!ctx) return null;
   const { profile, settings, configuredFirstParty, isInternal } = ctx;
   const concrete = row.model
-    ? (requestsDefaultModel(row.model) ? settings.defaultModel : concreteModelId(row.model, t.env))
+    ? (requestsDefaultModel(row.model) ? settings.defaultModel : storedModelId(row.model, t.env))
     : settings.defaultModel;
   if (isMockModel(concrete)) return null;
   if (!isInternal) {
@@ -762,7 +762,7 @@ function statelessAdmission(t: Tenant, profile: TenantProfile | null): Stateless
   return {
     status: "admitted",
     runLimits: t.ctx.storage.kv.get<RunLimitsConfig>("runLimits") ?? null,
-    defaultModel: profile ? starterModelSettings(t, profile).defaultModel : concreteModelId("camelrun/default", t.env),
+    defaultModel: profile ? starterModelSettings(t, profile).defaultModel : storedModelId("camelrun/default", t.env),
     balanceUsd: profile?.balanceUsd ?? 0,
   };
 }
@@ -1094,7 +1094,7 @@ async function dispatchSingleAgentEntry(
 ): Promise<"acked" | "freed" | "retry"> {
   try {
     const concrete = row.model
-      ? (requestsDefaultModel(row.model) ? defaultModel : concreteModelId(row.model, t.env))
+      ? (requestsDefaultModel(row.model) ? defaultModel : storedModelId(row.model, t.env))
       : defaultModel;
     const prefetchedProvider = await prefetchProvider(t, concrete, row.key_scope ?? null);
     const res = await withTimeout(
@@ -1181,7 +1181,7 @@ export async function executeDrainPlan(t: Tenant, initialPlan: DrainPlan): Promi
     let freedSlots = 0;
     if (plan.toDispatch.length > 0) {
       const profile = readProfileOrNull(t);
-      const defaultModel = profile ? starterModelSettings(t, profile).defaultModel : concreteModelId("camelrun/default", t.env);
+      const defaultModel = profile ? starterModelSettings(t, profile).defaultModel : storedModelId("camelrun/default", t.env);
       const balanceUsd = profile?.balanceUsd ?? 0;
 
       const outcomes = await Promise.all(

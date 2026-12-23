@@ -49,7 +49,7 @@ import { BUILTIN_SUITES, resolveAgentPolicy, THINKING_LEVELS } from "./lib/agent
 import { isPreNativeBindingRejection, type EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { resolveUpsertLanguage } from "./lib/language.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
-import { assertModelNotRetired, concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
+import { assertModelNotRetired, retirementOf, storedModelId } from "./model-ids.ts";
 import { MAX_RUN_REPLY_BYTES, MAX_WAIT_SECONDS, traceparentField, waitSecondsSchema } from "./run-poll.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
@@ -271,7 +271,7 @@ export interface McpAgentConfigDeps {
 async function resolveDefaultModelChoice(env: Env, tenantStub: TenantStub, rawModel?: string) {
   const followsDefault = requestsDefaultModel(rawModel);
   const model = followsDefault
-    ? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
+    ? storedModelId((await tenantStub.getMe()).defaultModel, env)
     : rawModel!.trim();
   return { followsDefault, model };
 }
@@ -304,7 +304,8 @@ async function prepareOAuthAgentUpsert(
   if (input.definition) {
     const def = await tenantStub.getDefinition(input.definition, true);
     if (!def) throw new ApiError(404, "definition_not_found", `Definition '${input.definition}' not found`);
-    defCfg = def.config;
+    const retired = retirementOf(def.config.model);
+    defCfg = retired ? { ...def.config, model: retired.replacement } : def.config;
     binding = def.binding;
     assertCredentialConfig(auth, defCfg, input.definition);
   }
@@ -390,7 +391,7 @@ export async function upsertMcpAgent(
     key: trimmedKey,
     input: withoutGitHubRepos(input),
     ...(coding.credentialRefs ? { githubCredentialRefs: true } : {}),
-    defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+    defaultModel: storedModelId(undefined, env),
     candidateAgentId,
     candidateTokenHash: minted.tokenHash,
     candidateSealedToken,
@@ -577,9 +578,9 @@ export async function upsertMcpAgent(
     repoId: prep.repoId,
     branch: prep.branch,
     model: initResult.config.model,
-    effectiveModel: initResult.config.model === "camelrun/default"
-      ? (prep.defaultModel ?? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID)
-      : concreteModelId(initResult.config.model, env),
+    effectiveModel: storedModelId(initResult.config.model === "camelrun/default"
+      ? prep.defaultModel ?? (await tenantStub.getMe()).defaultModel
+      : initResult.config.model, env),
     builtinTools: initResult.config.builtinTools ?? null,
     language: initResult.config.language ?? null,
     engine: "pi",
@@ -643,7 +644,7 @@ export async function configureMcpAgent(
 
   let cachedDefaultModel: string | undefined;
   const getDefaultModel = async () => {
-    cachedDefaultModel ??= (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID;
+    cachedDefaultModel ??= storedModelId((await tenantStub.getMe()).defaultModel, env);
     return cachedDefaultModel;
   };
   const resolvePatchModel = async (raw: string) => {

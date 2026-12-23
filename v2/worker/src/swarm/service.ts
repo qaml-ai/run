@@ -12,6 +12,7 @@ import { apiError } from "../lib/error-codes.ts";
 import { computeRepoDiff } from "../lib/repo-diff.ts";
 import { hasScope, assertScope } from "../lib/scopes.ts";
 import { type SwarmRepoConfig } from "../lib/swarm-repo.ts";
+import { retirementOf } from "../model-ids.ts";
 import { assertSetupFunding } from "../setup-funding.ts";
 import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { assertByokInfraFunds, type RepoRecord } from "../tenant/shared.ts";
@@ -215,7 +216,7 @@ export async function createSwarm(
       cachedDefaultModel ??= (await tenant.getMe()).defaultModel;
       model = cachedDefaultModel;
     }
-    await assertSetupFunding(env, tenantId, model, { surface: "swarm_create", keyScope: ft.keyScope ?? null });
+    await assertSetupFunding(env, tenantId, retirementOf(model)?.replacement ?? model, { surface: "swarm_create", keyScope: ft.keyScope ?? null });
   }
 
   const { entry, created } = await callSwarmRpc("registerSwarm", () =>

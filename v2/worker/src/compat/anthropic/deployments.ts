@@ -18,8 +18,8 @@
  *   and records one `deployment_run`: with `session_id`, or with a vendor `error` (exactly one is set). A first turn
  *   that is refused (402 monthly cap or credits, 403 suspended, 429) removes the session it made.
  * - Failure behaviour is the vendor's: an archived or missing agent archives the deployment and records no run; an
- *   archived or missing environment, vault, file or memory store, an archived roster agent, a retired model or a
- *   suspended account records a failed run and pauses the deployment (`paused_reason.error.type` = the run's
+ *   archived or missing environment, vault, file or memory store, an archived roster agent, a retired model with no
+ *   active replacement or a suspended account records a failed run and pauses the deployment (`paused_reason.error.type` = the run's
  *   `error.type`); a rate limit, a refused session or an outage records a failed run and the schedule goes on.
  *
  * Lifecycle and run events go to `deployment-events.ts` for webhooks. `DELETE /v1/deployments/{id}` is a camelRun
@@ -41,7 +41,7 @@ import { ApiError, type AuthContext, type Env } from "../../types.ts";
 import { emitDeploymentEvent, type DeploymentLifecycleType, type DeploymentRunEventType } from "./deployment-events.ts";
 import { CompatError, invalid, notFound } from "./errors.ts";
 import { NS_FILE } from "./files.ts";
-import { assertManagedModelNotRetired, isObj, normalizeAsyncTools, normalizeMetadata, type Json } from "./mapping.ts";
+import { assertManagedModelNotRetired, isObj, normalizeAsyncTools, normalizeMetadata, withActiveStoredModel, type Json } from "./mapping.ts";
 import { NS_MEMSTORE } from "./memory.ts";
 import { rosterOf } from "./multiagent.ts";
 import { checkInitialOutcomes } from "./outcomes.ts";
@@ -222,6 +222,7 @@ async function resolveAgentRef(tenant: Tenant, raw: unknown): Promise<Json> {
       agent = v;
     }
   }
+  agent = withActiveStoredModel(agent);
   assertManagedModelNotRetired(String((agent.model as Json | undefined)?.id ?? ""));
   return { type: "agent", id, version: agent.version };
 }
@@ -435,10 +436,11 @@ export async function preflight(env: Env, tenantId: string, tenant: Tenant, d: D
   const agentDoc = (await tenant.compatGet(NS_AGENT, String(ref.id))) as { agent: Json } | null;
   if (!agentDoc) return { kind: "archive", reason: `agent \`${String(ref.id)}\` was deleted` };
   if (agentDoc.agent.archived_at) return { kind: "archive", reason: `agent \`${String(ref.id)}\` is archived` };
-  const version = ref.version === agentDoc.agent.version
+  const saved = ref.version === agentDoc.agent.version
     ? agentDoc.agent
     : ((await tenant.compatGet(NS_AGENT_VERSION, versionDocId(String(ref.id), Number(ref.version)))) as Json | null);
-  if (!version) return { kind: "archive", reason: `agent \`${String(ref.id)}\` version ${String(ref.version)} was deleted` };
+  if (!saved) return { kind: "archive", reason: `agent \`${String(ref.id)}\` version ${String(ref.version)} was deleted` };
+  const version = withActiveStoredModel(saved);
   try {
     assertManagedModelNotRetired(String((version.model as Json | undefined)?.id ?? ""));
   } catch (error) {

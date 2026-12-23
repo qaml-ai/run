@@ -144,10 +144,10 @@ where you are a member by leaving credential access unchecked.
   left out is unchanged. The id must be in `GET /v2/models` and available to the account itself (a key in a model key
   set does not count); `camelrun/fast`, `camelrun/strong` and `camelrun/deepseek-flash` work, `camelrun/default` does not (use `null`). Errors:
   `400 invalid_request`, `400 model_not_found`, `400 model_unavailable` (with `unavailableReason`, as in
-  `GET /v2/models`), `400 model_retired` (a model its provider retired; `replacement` names the model to use, which is
-  never used for you), `503 updating` while the account's runtime is still updating after a deploy. When the
-  default stops working later (its key removed, the model retired), `GET` says so with `defaultModelAvailable: false`
-  and `defaultModelUnavailableReason`, and runs on it fail with their usual code; nothing falls back to another model.
+  `GET /v2/models`), `400 model_retired` (the requested id has retired and `replacement` names the model to use),
+  `503 updating` while the account's runtime is still updating after a deploy. A default saved before retirement
+  uses the replacement at run time. Past usage retains its original model and price. If the default can't run
+  (for example, its key was removed), `GET` returns `defaultModelAvailable: false` and `defaultModelUnavailableReason`.
   On an account with only starter credit, a default that credit doesn't pay for (and no key of the account's own for
   its provider) is `defaultModelUnavailableReason: "starter_credit_only"`; `PATCH` still accepts it.
   The default applies to agents that follow it and to `POST /v2/runs` and `POST /v2/runs/text` without a `model`; not
@@ -1751,10 +1751,15 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
 - `POST /v2/transcriptions`, `POST /v2/speech`, `POST /v2/images`, `GET /v2/images/:id` (backed by R2).
   On the platform's key all three check funds before calling the provider: `402 insufficient_credits` at no balance and
   `402 monthly_cap_exceeded` at an enforced monthly cap, including a configured first-party reserve tenant's hard cap.
+  `POST /v2/images` and MCP `media_write.generate_image` default to `gpt-image-2.5-flare`. Retired OpenAI image
+  models return `400 image_model_unsupported` before generation or editing, including with your own key.
   `POST /v2/images` charges a generation as soon as the provider answers with its token usage, before the image is
   downloaded, checked or stored, so a later 502 or storage error still bills the image the provider made. A retry is
   a new generation and a new charge (no `Idempotency-Key`). Accepted limit: a 402 is decided before the request, so
   one request in flight can take a tenant past its cap by its own cost.
+- `POST /v2/speech` and MCP `media_write.speech` use `gpt-4o-mini-tts` by default. OpenAI shuts down this
+  model, `tts-1` and `tts-1-hd` on January 6, 2027. The [OpenAI migration guide](https://developers.openai.com/api/docs/guides/text-to-speech)
+  requires a Realtime integration for `gpt-realtime-2.1-mini`. Passing that model to the speech endpoint fails.
 - ElevenLabs voice calls are charged at the call's end on the elapsed time; when the provider's final duration is
   shorter, the difference is credited once and taken off the original charge's day in `GET /v2/usage`, so it no longer
   counts toward the monthly cap.

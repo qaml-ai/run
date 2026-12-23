@@ -12,7 +12,7 @@ Use `/v2/key-scopes/:scope/providers/browser-use` for a scoped agent. See [Brows
 **Reasoning.** A reasoning model whose agent, definition or call sets no `thinkingLevel` runs at `low`, never off:
 pi-ai sends an unset level as reasoning off (`reasoning: {effort: "none"}`, or thinking disabled), and about a third
 of OpenRouter's reasoning models (Gemini 4 Carbon behind `camelrun/strong`, Claude Sonnet 5.5 and Opus 5.5, Fable 5,
-gpt-oss-120b, o3, Gemini 3.5 and 3.8 Flash, Grok 4.5) and OpenAI's `chat-latest` refuse that with a 400 "Reasoning
+gpt-oss-120b, Gemini 3.5 and 3.8 Flash, Grok 4.5) and OpenAI's `chat-latest` refuse that with a 400 "Reasoning
 is mandatory". This holds on OpenRouter, OpenAI, ChatGPT sign-in (`openai-codex`), Azure and Gemini, for agent runs,
 the Managed Agents and OpenAI facades, `/v2/runs` and `/v2/decisions`; on Anthropic, Amazon Bedrock and custom
 providers an unset level keeps the provider's own default, as before. An OpenRouter routing variant (`:nitro`,
@@ -32,10 +32,10 @@ platform's. `?include=unavailable` (or `?available=false`) adds the rest, each w
 | `platform_key_missing` | the platform would serve it, but this runtime has no key for the provider |
 | `scope_excludes_platform` | you asked for a key scope, and a scope never falls back to the platform's keys |
 | `unpriced` | only the platform's key could serve it, and it has no price to bill (Gemma on Gemini) |
-| `not_offered_by_provider` | OpenRouter's live model list no longer has it, or the provider refuses it on the platform's key (`openai/chat-latest`; Gemini 2.5 Flash, which Google says is "no longer available to new users", and 2.5 Flash-Lite and Pro with it) |
+| `not_offered_by_provider` | OpenRouter's live model list omits the id, or the provider refuses it on the platform's key |
 | `batch_only` | an OpenRouter `:batch` variant, which chat completions cannot use |
-| `retired` | kept only so existing usage bills at its price: o1, o1-pro, o3-mini, o4-mini, gpt-4, gpt-4-turbo, gpt-4.1-nano, gpt-4o-2024-05-13, gpt-5-chat-latest, gpt-5.3-codex-spark (OpenAI and Azure), two Gemini previews |
-| `model_retired` | its provider retired it, so requests to it fail on any key; the row has `replacement` (the model to move to) and `retiredOn`. See below |
+| `retired` | a historical catalog entry retained for billing |
+| `model_retired` | the provider retired this id. See `replacement` and `retiredOn` on the full row |
 | `context_unknown` | your own model alias with no declared context window (`models` on its provider record) |
 
 **DeepSeek V4.1-Flash-1214.** Use `camelrun/deepseek-flash` or `openrouter/deepseek/deepseek-v4.1-flash-1214`.
@@ -53,25 +53,38 @@ each is its own route and price, so nothing is merged. `?limit=` (1–100) and `
 total, nextCursor?, models }`; `detail=false` gives compact entries, paged or not; Hosted MCP `list_models` always pages (30
 compact models by default). Without them the reply is the whole array, as before.
 
-**Retired models.** When a provider retires a model, camelRun keeps its catalog row, so usage already recorded on it
-keeps its price, and refuses anything new on it with `400 model_retired`, whose `message` names the model to use and
-whose `replacement` field is its id: an agent create or update, a run (`POST /v2/runs`, decisions and their
-`fallbackModels`), the account's default model, a definition, the Claude Managed Agents and OpenAI Agents facades and
-imports. camelRun never runs the replacement, or any other model, in its place: you change the model. An agent saved
-before the retirement fails each run with error `model_retired` (on the run, and in the console) until its model is
-changed. Retired on the Claude API (Anthropic's [model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations)):
+**Retired models.** The API, hosted MCP `list_models`, CLI and console show available models by default.
+To check a retired id, use `GET /v2/models?include=unavailable`, `list_models({available: false, detail: true})`,
+`camelrun models --all`, `camelrun v3 models list --include unavailable --all` or **All** on the console's
+Models page. The catalog entry keeps the price for past usage.
+
+Naming a retired provider model explicitly in a new request returns `400 model_retired` with a `replacement`.
+This includes new defaults, agents, definitions, runs and decision fallbacks. An existing agent or account default
+saved before retirement uses its replacement at run time. The replacement has its own price and needs a usable
+key in the same scope. Check the provider prefix when choosing a model. Azure, Bedrock and OpenRouter have
+their own availability schedules.
+
+These examples cover recent retirements on the [Anthropic](https://platform.claude.com/docs/en/about-claude/model-deprecations),
+[OpenAI](https://developers.openai.com/api/docs/deprecations) and [Gemini](https://ai.google.dev/gemini-api/docs/deprecations) APIs.
 
 | Model | Ids | Retired | Use |
 | --- | --- | --- | --- |
 | Claude Haiku 3.5 | `anthropic/claude-3-5-haiku-latest`, `anthropic/claude-3-5-haiku-20241022` | 2026-02-19 | `anthropic/claude-haiku-5-5` |
 | Claude Sonnet 4 | `anthropic/claude-sonnet-4-0`, `anthropic/claude-sonnet-4-20250514` | 2026-06-15 | `anthropic/claude-sonnet-5-5` |
 | Claude Sonnet 4.5 | `anthropic/claude-sonnet-4-5`, `anthropic/claude-sonnet-4-5-20250929` | 2026-11-30 | `anthropic/claude-sonnet-5-5` |
+| Gemini 2.5 Flash | `gemini/gemini-2.5-flash` | 2026-12-01 | `gemini/gemini-3.5-flash-lite` |
+| GPT-5 and o3 | `openai/gpt-5`, `openai/gpt-5-pro`, `openai/o3`, `openai/o3-pro` | 2026-12-11 | `openai/gpt-6.2-sol` |
+| GPT-5 mini | `openai/gpt-5-mini` | 2026-12-11 | `openai/gpt-6.1-terra` |
+| GPT-5 nano | `openai/gpt-5-nano` | 2026-12-11 | `openai/gpt-6-luna` |
+| Gemini 4 Argon | `gemini/gemini-4-argon` | 2026-12-15 | `gemini/gemini-4-carbon` |
 
-Bedrock and OpenRouter set their own schedules, so their Claude ids are not affected.
+**January 2027.** Move OpenAI GPT-4o, GPT-4o mini, GPT-4.1 and GPT-4.1 mini to `openai/gpt-6-luna`
+before January 14. Move Anthropic Claude Opus 4.5 to `anthropic/claude-opus-5-5` before January 22.
 
 **Price 0 or variable.** OpenRouter's routers (`openrouter/openrouter/auto`, `auto-beta`, `typesafe/jev-router`,
 `openrouter/openrouter/free`) list a variable price (-1) or 0. On platform credits they are billed what OpenRouter
-reports charging for the call, never $0. A response without a reported cost is looked up afterwards in OpenRouter's
+reports charging for the call. See [OpenRouter pricing](https://openrouter.ai/models).
+A response without a reported cost is looked up afterwards in OpenRouter's
 generation record (`GET /api/v1/generation`, retried while it lags) and settled then; if it still cannot be read
 after a few minutes, the call is recorded as owed, alerted, and the model answers `503 model_cost_unresolved` for your
 account until the cost is settled. Only an `openrouter/...:free` id that OpenRouter prices at 0 is free. A model with
@@ -115,8 +128,8 @@ removed, at most 500 characters) and, when it is recognisable, `providerError`: 
 - `POST /v2/runs` and `POST /v2/runs/text` without a `model` use the account default. `/v2/decisions` defaults to [Clef 2](decisions.md#in-v2-post-v2decisions).
 - An agent with a model key set calls providers with that set's keys only, so the default it follows needs a key in
   the set for its provider.
-- If the default stops working (its key removed, the model retired), runs on it fail with their usual code and
-  Models says why. Nothing falls back to another model.
+- A retired default uses its replacement as described above. If the required key is missing, Models says why
+  the default is unavailable and runs fail until you add a key or choose another model.
 
 ## Your own keys and credit
 

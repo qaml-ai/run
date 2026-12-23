@@ -373,7 +373,7 @@ describe("workflow step models: unit", () => {
 
     const baseModels: V2ModelView[] = [
       { id: "azure/gpt-6-luna", provider: "azure", modelId: "gpt-6-luna", reasoning: true, contextWindow: 272_000, maxTokens: 128_000, input: ["text", "image"], cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 }, available: true },
-      { id: "openai/gpt-5", provider: "openai", modelId: "gpt-5", reasoning: true, contextWindow: 400_000, maxTokens: 128_000, input: ["text", "image"], cost: { input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 1.25 }, available: true },
+      { id: "openai/gpt-5.2", provider: "openai", modelId: "gpt-5.2", reasoning: true, contextWindow: 400_000, maxTokens: 128_000, input: ["text", "image"], cost: { input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 1.25 }, available: true },
       { id: "openrouter/openai/gpt-5", provider: "openrouter", modelId: "openai/gpt-5", reasoning: true, contextWindow: 400_000, maxTokens: 128_000, input: ["text", "image"], cost: { input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 1.25 }, available: true },
       { id: "openai-codex/gpt-6-luna", provider: "openai-codex", modelId: "gpt-6-luna", reasoning: true, contextWindow: 272_000, maxTokens: 128_000, input: ["text", "image"], cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 }, available: false, unavailableReason: "no_tenant_key" },
     ];
@@ -426,8 +426,12 @@ describe("workflow step models: unit", () => {
       ok: true,
       model: "openrouter/openai/gpt-5:nitro",
     });
-    assert.deepEqual(await checkWorkflowModel("openai-responses/gpt-5", platformCtx), { ok: true, model: "openai/gpt-5" });
-    assert.deepEqual(await checkWorkflowModel("OpenAI/GPT-5", platformCtx), { ok: true, model: "openai/gpt-5" });
+    assert.deepEqual(await checkWorkflowModel("openai-responses/gpt-5.2", platformCtx), { ok: true, model: "openai/gpt-5.2" });
+    assert.deepEqual(await checkWorkflowModel("OpenAI/GPT-5.2", platformCtx), { ok: true, model: "openai/gpt-5.2" });
+    for (const id of ["OpenAI/GPT-5", "openai-codex/gpt-5", "openai-responses/gpt-5", "google/gemini-2.5-pro", "openrouter/openai/o3:floor"]) {
+      const result = await checkWorkflowModel(id, platformCtx);
+      assert.ok(!result.ok && result.code === "model_retired", id);
+    }
     assert.deepEqual(await checkWorkflowModel("Azure/GPT-6-Luna", platformCtx), { ok: true, model: "azure/gpt-6-luna" });
     assert.deepEqual(await checkWorkflowModel("CamelRun/Default", platformCtx), { ok: true, model: "azure/gpt-6-luna" });
 
@@ -448,7 +452,7 @@ describe("workflow step models: unit", () => {
     if (!unseededRes.ok) assert.equal(unseededRes.code, "unknown_model");
 
     // openai-codex/* must NEVER inherit platform OPENAI_API_KEY; requires openai-codex key, and still rejects retired models
-    const noCodex = await checkWorkflowModel("openai-codex/gpt-5", platformCtx);
+    const noCodex = await checkWorkflowModel("openai-codex/gpt-6-luna", platformCtx);
     assert.equal(noCodex.ok, false);
     if (!noCodex.ok) {
       assert.equal(noCodex.code, "model_unavailable");
@@ -457,10 +461,13 @@ describe("workflow step models: unit", () => {
     const codexCtx = mkCtx({
       "": [{ provider: "openai-codex", models: { "my-custom-v1": { contextWindow: 64_000, maxTokens: 16_384 } } }],
     });
-    assert.deepEqual(await checkWorkflowModel("OpenAI-Codex/GPT-5", codexCtx), { ok: true, model: "openai-codex/gpt-5" });
+    assert.deepEqual(await checkWorkflowModel("OpenAI-Codex/GPT-6-LUNA", codexCtx), { ok: true, model: "openai-codex/gpt-6-luna" });
     const retiredCodex = await checkWorkflowModel("openai-codex/gpt-4", codexCtx);
     assert.equal(retiredCodex.ok, false);
-    if (!retiredCodex.ok) assert.equal(retiredCodex.code, "model_unavailable");
+    if (!retiredCodex.ok) {
+      assert.equal(retiredCodex.code, "model_retired");
+      assert.equal(retiredCodex.replacement, "openai-codex/gpt-5.6-sol");
+    }
     // Tenant-declared custom model id
     assert.deepEqual(await checkWorkflowModel("openai-codex/my-custom-v1", codexCtx), {
       ok: true,
@@ -574,13 +581,13 @@ describe("workflow step models (workerd)", { timeout: 240_000 }, () => {
     const ok = await api("POST", "/v2/workflows/validate", {
       code: [
         `const a = await wf.map([1, 2], (n, i, itemWf) => itemWf.run({ config: { model: "azure/gpt-6-luna" } }, "n=" + n));`,
-        `const b = await wf.run({ definition: "wf-model-def", model: "openai/gpt-5-mini" }, "def");`,
-        `return await wf.agent("synth", { model: "openai/gpt-5" });`,
+        `const b = await wf.run({ definition: "wf-model-def", model: "openai/gpt-6.1-terra" }, "def");`,
+        `return await wf.agent("synth", { model: "openai/gpt-6.2-sol" });`,
       ].join("\n"),
     });
     assert.equal(ok.status, 200, ok.text);
     assert.equal(ok.json.valid, true, ok.text);
-    assert.deepEqual(ok.json.plan.models, ["azure/gpt-6-luna", "openai/gpt-5-mini", "openai/gpt-5"]);
+    assert.deepEqual(ok.json.plan.models, ["azure/gpt-6-luna", "openai/gpt-6.1-terra", "openai/gpt-6.2-sol"]);
 
     // Top-level body.model unknown also fails validate with unknown_model
     const badHostModel = await api("POST", "/v2/workflows/validate", {
@@ -836,13 +843,13 @@ describe("workflow step models (workerd)", { timeout: 240_000 }, () => {
     const validCamelrun = await api("POST", "/v2/workflows/validate", {
       code: [
         `const parts = await camelrun.map([1, 2], (n, i, itemWf) => itemWf.run({ config: { model: "azure/gpt-6-luna", builtins: [] } }, "item-" + n));`,
-        `return await camelrun.agent("summarize", { model: "openai/gpt-5" });`,
+        `return await camelrun.agent("summarize", { model: "openai/gpt-6.2-sol" });`,
       ].join("\n"),
     });
     assert.equal(validCamelrun.status, 200, validCamelrun.text);
     assert.equal(validCamelrun.json.valid, true, validCamelrun.text);
     assert.equal(validCamelrun.json.plan.wfRunCallSites, 1);
-    assert.deepEqual(validCamelrun.json.plan.models, ["azure/gpt-6-luna", "openai/gpt-5"]);
+    assert.deepEqual(validCamelrun.json.plan.models, ["azure/gpt-6-luna", "openai/gpt-6.2-sol"]);
 
     const syntaxErr = await api("POST", "/v2/workflows/validate", {
       code: `const x = await camelrun.step("s", () => 1);\nconst broken = ;`,
@@ -900,9 +907,9 @@ describe("workflow step models (workerd)", { timeout: 240_000 }, () => {
     assert.equal(shadowSyntax.json.errors[0].code, "syntax_error");
     assert.equal(shadowSyntax.json.errors[0].line, 3, shadowSyntax.text);
 
-    // openai-codex/gpt-5 fails until tenant adds openai-codex key (even with OPENAI_API_KEY set)
+    // openai-codex/gpt-6-luna fails until tenant adds openai-codex key (even with OPENAI_API_KEY set)
     const noCodex = await api("POST", "/v2/workflows/validate", {
-      code: `return await camelrun.agent("hi", { model: "openai-codex/gpt-5" });`,
+      code: `return await camelrun.agent("hi", { model: "openai-codex/gpt-6-luna" });`,
     }, tnt);
     assert.equal(noCodex.json.valid, false, noCodex.text);
     assert.equal(noCodex.json.errors[0].code, "unknown_model");
@@ -917,9 +924,9 @@ describe("workflow step models (workerd)", { timeout: 240_000 }, () => {
         `await camelrun.run({ config: { model: "openrouter/openai/gpt-5:floor" } }, "f");`,
         `await camelrun.run({ config: { model: "openrouter/openai/gpt-5:online" } }, "o");`,
         `await camelrun.run({ config: { model: "openrouter/openai/gpt-5:exacto" } }, "e");`,
-        `await camelrun.run({ config: { model: "openai-codex/gpt-5" } }, "c");`,
-        `await camelrun.run({ config: { model: "openai-responses/gpt-5" } }, "r");`,
-        `return await camelrun.agent("s", { model: "OpenAI/GPT-5" });`,
+        `await camelrun.run({ config: { model: "openai-codex/gpt-6-luna" } }, "c");`,
+        `await camelrun.run({ config: { model: "openai-responses/gpt-6.2-sol" } }, "r");`,
+        `return await camelrun.agent("s", { model: "OpenAI/GPT-6.2-SOL" });`,
       ].join("\n"),
     }, tnt);
     assert.equal(validVariants.status, 200, validVariants.text);
@@ -1017,7 +1024,7 @@ describe("workflow step models (workerd)", { timeout: 240_000 }, () => {
     }, tnt);
 
     const noScopedKey = await api("POST", "/v2/workflows/validate", {
-      code: `return await camelrun.agent("hi", { model: "openai/gpt-5" });`,
+      code: `return await camelrun.agent("hi", { model: "openai/gpt-6.2-sol" });`,
     }, tnt);
     assert.equal(noScopedKey.json.valid, false, noScopedKey.text);
     assert.equal(noScopedKey.json.errors[0].code, "unknown_model");
@@ -1025,7 +1032,7 @@ describe("workflow step models (workerd)", { timeout: 240_000 }, () => {
 
     await api("PUT", "/v2/key-scopes/wf-val-scope/providers/openai", { apiKey: "sk-scoped-openai-0000" }, tnt);
     const withScopedKey = await api("POST", "/v2/workflows/validate", {
-      code: `return await camelrun.agent("hi", { model: "openai/gpt-5" });`,
+      code: `return await camelrun.agent("hi", { model: "openai/gpt-6.2-sol" });`,
     }, tnt);
     assert.equal(withScopedKey.status, 200, withScopedKey.text);
     assert.equal(withScopedKey.json.valid, true, withScopedKey.text);

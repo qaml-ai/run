@@ -25,6 +25,10 @@ describe("camelrun v3", () => {
       res.writeHead(401).end(JSON.stringify({ error: { code: "invalid_stub", message: req.headers.authorization } }));
     } else if (req.headers.authorization !== "Bearer stub") {
       res.writeHead(401).end();
+    } else if (req.url === "/v3/models?include=unavailable") {
+      res.end(JSON.stringify({ models: [
+        { id: "openai/gpt-5-nano", available: false, unavailableReason: "model_retired", retiredOn: "2026-12-11", replacement: "openai/gpt-6-luna" },
+      ], nextCursor: null }));
     } else if (pathname === "/v3/replays/evr_1" && req.method === "GET") {
       res.end(JSON.stringify({ ...Object.fromEntries(searchParams), nextCursor: searchParams.has("resultsCursor") ? null : "a/b+" }));
     } else if (req.url === "/v3/issues?category=queued") {
@@ -156,6 +160,9 @@ describe("camelrun v3", () => {
     assert.equal((await json("models", "get", "openrouter/org/model", "--key-scope", "work", "--json")).path,
       "/v3/models/openrouter%2Forg%2Fmodel?keyScope=work");
     assert.equal((await cli("models", "get", "../me")).code, 1);
+    const retired = await cli("models", "list", "--include", "unavailable");
+    assert.equal(retired.code, 0, retired.err);
+    assert.match(retired.out, /openai\/gpt-5-nano +false +model_retired +2026-12-11 +openai\/gpt-6-luna/);
   });
 
   it("requires the matching SDK with the v3 export", () => {

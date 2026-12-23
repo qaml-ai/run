@@ -161,7 +161,7 @@ describe("Answers with", () => {
     await user.click(await screen.findByRole("option", { name: /^support · / }));
     expect(sheet.getByLabelText("Answers with").textContent).toBe("support");
     const summary = sheet.getByText("Edits to the agent reach each conversation from its next message.").parentElement!;
-    expect(summary.textContent).toBe("anthropic/claude-sonnet-4-5 · 2 toolsEdits to the agent reach each conversation from its next message.");
+    expect(summary.textContent).toBe("anthropic/claude-sonnet-5-5 · 2 toolsEdits to the agent reach each conversation from its next message.");
 
     // Default model only keeps its own words, and no summary.
     await user.click(sheet.getByLabelText("Answers with"));
@@ -209,7 +209,7 @@ describe("Answers with", () => {
       "PUT /console/v2/definitions/support-triage-telegram-3",
       `POST ${channelsPath}`,
     ]);
-    expect(requests[0]!.body).toEqual({ model: "anthropic/claude-sonnet-4-5", builtins: ["files"] });
+    expect(requests[0]!.body).toEqual({ model: "anthropic/claude-sonnet-5-5", builtins: ["files"] });
     expect(requests[1]!.body).toMatchObject({ definition: "support-triage-telegram-3" });
   });
 

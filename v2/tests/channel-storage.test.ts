@@ -105,6 +105,25 @@ test("channel storage migrates old rows, isolates atomic delivery claims and pro
   assert.equal(await send("unregister", registry, { id: first, tenantId: "tenant-a" }), true);
   assert.equal(await send("resolve", registry, { id: first }), null);
 
+  await t.test("channel writes reject retired models, and each delivery resolves old preferences", async () => {
+    const model = "openai/gpt-5-mini";
+    const agentConfig = { model };
+    const routed = "ch_00000000000000000004";
+    assert.deepEqual(await send("routed-create", "tenant-a", { id: routed, agentConfig }, 400), { code: "model_retired" });
+    assert.equal(await send("resolve", registry, { id: routed }), null);
+    assert.deepEqual(await send("create", "tenant-a", { agentConfig }, 400), { code: "model_retired" });
+    const { id } = await send<{ id: string }>("create", "tenant-a");
+    assert.deepEqual(await send("channel-update", "tenant-a", { id, agentConfig }, 400), { code: "model_retired" });
+    await send("pin-channel-model", "tenant-a", { id, model });
+    for (let i = 0; i < 2; i++) {
+      const { agentId } = await send<{ agentId: string }>("channel-deliver", "tenant-a", { id });
+      const config = await send<{ model: string }>("channel-config", "tenant-a", { agentId });
+      assert.equal(config.model, "openai/gpt-6.1-terra");
+    }
+    const stored = await send<{ agentConfigJson: string }>("get", "tenant-a", { id });
+    assert.equal(JSON.parse(stored.agentConfigJson).model, model);
+  });
+
   await t.test("channel deliveries keep a lazily provisioned workspace and honor an explicit repo", async () => {
     await send("seed-repo", "tenant-a", { id: "auto-workspace" });
     await send("seed-repo", "tenant-a", { id: "selected-workspace" });

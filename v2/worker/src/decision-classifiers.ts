@@ -4,8 +4,8 @@
  *
  * - `openrouter/typesafe/jev-1.14` and `openrouter/typesafe/jev-1.13`: TypeSafe Jev on OpenRouter's
  *   System One API (`POST /api/v1/systemone`), with the tenant's (or key scope's) OpenRouter key, else the platform's.
- *   $0.042 per million input tokens, $0 output (OpenRouter's list, 2026-12-01). `typesafe/jev-1.x` is short for these.
- * - `cloudflare/typesafe/jev-1.14.0`: Jev on Cloudflare Workers AI (zero data retention; same price), and
+ *   OpenRouter pricing https://openrouter.ai/typesafe/jev-1.14. `typesafe/jev-1.x` is short for these.
+ * - `cloudflare/typesafe/jev-1.14.0`: Jev on Cloudflare Workers AI (zero data retention), and
  *   the default `cloudflare/clef-2` and `cloudflare/clef` ($0.24 per million input tokens), `cloudflare/clef-omni`
  *   ($0.15) and `cloudflare/clef-flash` ($0.038). These go through the Worker's `AI` binding (`env.AI.run`); a
  *   deployment without it (plain workerd) answers `decision_model_unavailable`. Workers AI reports no cost, so they bill

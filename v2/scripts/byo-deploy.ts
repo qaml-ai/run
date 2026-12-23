@@ -3,7 +3,7 @@
  * Self-host installer for camelRun v2 in your own Cloudflare account.
  * Automates docs/operations/deploy-your-own-cloudflare.md end to end:
  *   npm run byo:deploy -- --account-id <id> --token-file <path> --workers-dev \
- *     --default-model openrouter/openai/gpt-5 --model-key-file <path>
+ *     --default-model openrouter/openai/gpt-6-luna --model-key-file <path>
  *
  * Re-running with the same --instance upgrades in place: reuses secrets and state,
  * re-renders Wrangler configs from the checked-in wrangler.example.jsonc templates,
@@ -17,6 +17,7 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
+import { isRetiredMediaModel, modelRetirement } from "../shared/model-retirements.ts";
 import { checkWorkerConfig, parseJsonc } from "./check-worker-config.ts";
 
 export const FORBIDDEN_ACCOUNT_IDS = new Set([
@@ -208,8 +209,11 @@ export function modelSecretName(defaultModel: string): string | null {
   if (trimmed.toLowerCase() === "mock") return null;
   const slash = trimmed.indexOf("/");
   if (slash <= 0 || slash === trimmed.length - 1) {
-    throw new Error(`Invalid --default-model "${defaultModel}": expected <provider>/<model> (for example openrouter/openai/gpt-5, openai/gpt-5, or mock/default).`);
+    throw new Error(`Invalid --default-model "${defaultModel}": expected <provider>/<model> (for example openrouter/openai/gpt-6-luna, openai/gpt-6-luna, or mock/default).`);
   }
+  if (isRetiredMediaModel(trimmed)) throw new Error(`Retired --default-model "${trimmed}".`);
+  const retired = modelRetirement(trimmed);
+  if (retired) throw new Error(`Retired --default-model "${trimmed}". Use ${retired.replacement}.`);
   const provider = trimmed.slice(0, slash).toLowerCase();
   if (KEYLESS_MODEL_PROVIDERS.has(provider)) return null;
   const secretName = SUPPORTED_MODEL_KEY_ENV[provider];
@@ -2066,7 +2070,7 @@ async function resolveOptionsFromCli(argv: string[]): Promise<DeployOptions | nu
       throw new Error("Specify either --workers-dev or --domain <host> --zone <zone>.");
     }
 
-    const defaultModel = (flags.defaultModel ?? await ask("Default model (e.g. openrouter/openai/gpt-5 or mock/default)", "openrouter/openai/gpt-5")).trim();
+    const defaultModel = (flags.defaultModel ?? await ask("Default model (e.g. openrouter/openai/gpt-6-luna or mock/default)", "openrouter/openai/gpt-6-luna")).trim();
     const modelKeyEnv = modelSecretName(defaultModel);
     const stateDir = resolve(flags.stateDir ?? join(homedir(), ".camelrun-deploy", instance));
 

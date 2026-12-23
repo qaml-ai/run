@@ -6,7 +6,8 @@ import { assertNoStoredCredentials } from "../v3/credential-guard.ts";
 import { headerSealState, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { isAgentId, newAgentId, newAgentSlug, UNASSIGNED, UNTITLED_AGENT, v3ErrorCode } from "../v3/model.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import { concreteModelId, VIRTUAL_MODEL_ALIASES } from "../model-ids.ts";
+import { retirementReplacements } from "../../../shared/model-retirements.ts";
+import { storedModelId, VIRTUAL_MODEL_ALIASES } from "../model-ids.ts";
 import type { AgentUpsertInput } from "../types.ts";
 import { requireProfile } from "./accounts.ts";
 import { ADMISSION_SLOT_TTL_MS } from "./admission-queue.ts";
@@ -191,13 +192,17 @@ export async function getV3Session(t: Tenant, idOrKey: string) {
   return row ? { ...session(row), requestHash: row.v3_request_hash } : null;
 }
 
+// Bind as one JSON object so aliases and dated retirements do not exhaust SQLite's parameter limit.
+const replacements = JSON.stringify(retirementReplacements());
 function effectiveModelSql(args: string[], defaultModel: string) {
   const fallback = args.push(defaultModel);
+  const retired = args.push(replacements);
   const aliases = Object.entries({ ...VIRTUAL_MODEL_ALIASES, "camelrun/default": defaultModel })
     .map(([key, value]) => `WHEN ?${args.push(key)} THEN ?${args.push(value)}`).join(" ");
   return (column: string) => {
     const model = `trim(${column}, ${whitespace})`;
-    return `CASE ${model} ${aliases} ELSE COALESCE(NULLIF(${model}, ''), ?${fallback}) END`;
+    const replacement = `json_extract(?${retired}, '$.' || json_quote(lower(${model})))`;
+    return `CASE ${model} ${aliases} ELSE COALESCE(${replacement}, NULLIF(${model}, ''), ?${fallback}) END`;
   };
 }
 
@@ -291,7 +296,7 @@ export async function listV3Sessions(t: Tenant, opts: V3ListOptions) {
     const effective = effectiveModelSql(args, defaultModel);
     if (parent) {
       const { model } = JSON.parse(parent.config_json) as AgentUpsertInput;
-      const current = requestsDefaultModel(model) ? defaultModel : concreteModelId(model, t.env);
+      const current = requestsDefaultModel(model) ? defaultModel : storedModelId(model, t.env);
       where.push(`${effective("s.model")} <> ?${args.push(current)}`);
     } else {
       where.push(`d.v3_id IS NOT NULL AND ${effective("s.model")} <> ${effective("json_extract(d.config_json, '$.model')")}`);

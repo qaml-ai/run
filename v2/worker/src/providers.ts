@@ -3,6 +3,7 @@ import { BrowserBlockedUrlError, cdpEndpointFromRecord } from "./browser.ts";
 import { apiError } from "./lib/reliable.ts";
 import { isProductionRuntime } from "./lib/runtime-env.ts";
 import { assertSafePublicUrl } from "./lib/webhook-url.ts";
+import { assertModelNotRetired } from "./model-ids.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type AuthContext, type DeclaredModelSpec, type Env, type ProviderApiStyle } from "./types.ts";
 
@@ -155,6 +156,10 @@ export function parseProviderUpsertBody(provider: string, body: ProviderUpsertBo
   ) {
     throw new ApiError(400, "invalid_request", "`modelAliases` must map model IDs to non-empty upstream model names");
   }
+  for (const [alias, upstream] of Object.entries((aliases ?? {}) as Record<string, string>)) {
+    assertModelNotRetired(`${provider}/${alias}`);
+    if (provider !== "azure") assertModelNotRetired(`${provider}/${upstream}`);
+  }
   let apiStyle: ProviderApiStyle | null | undefined = undefined;
   if (body.apiStyle !== undefined) {
     if (body.apiStyle === null || body.apiStyle === "") {
@@ -165,13 +170,17 @@ export function parseProviderUpsertBody(provider: string, body: ProviderUpsertBo
       throw new ApiError(400, "invalid_request", "`apiStyle` must be one of openai-chat, openai-responses, openai-codex, anthropic, gemini");
     }
   }
+  const models = parseDeclaredModels(body.models);
+  for (const modelId of Object.keys(models ?? {})) {
+    assertModelNotRetired(`${provider}/${modelId}`);
+  }
   return {
     apiKey,
     baseUrl: baseUrlText || null,
     modelAliases: aliases as Record<string, string> | undefined,
     headers,
     apiStyle,
-    models: parseDeclaredModels(body.models),
+    models,
   };
 }
 

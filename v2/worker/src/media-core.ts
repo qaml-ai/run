@@ -12,6 +12,8 @@ import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
 import { fetchChecked, FetchError } from "./lib/reliable.ts";
 import { assertMockModelAllowed, isMockModel, requireProductionBinding, testOverrideUrl } from "./lib/runtime-env.ts";
+import { RETIRED_OPENAI_IMAGES } from "../../shared/model-retirements.ts";
+import { assertModelNotRetired } from "./model-ids.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { assertPlatformFunds } from "./starter-credit.ts";
 import {
@@ -53,6 +55,16 @@ const MINIMAL_PNG_BYTES = new Uint8Array([
 
 /** The image model when a request names none (docs/guides/images.md). */
 export const DEFAULT_IMAGE_MODEL = "gpt-image-2.5-flare";
+
+// V2-L92. OpenAI's media IDs live outside the agent catalog. A tenant key skips platform price checks,
+// so check for retirements separately before uploading the request or charging for it.
+function assertOpenAiMediaModel(model: string): void {
+  const id = model.trim().toLowerCase().replace(/^openai(?:-responses)?\//, "");
+  if (RETIRED_OPENAI_IMAGES.has(id)) {
+    throw new ApiError(400, "image_model_unsupported", `OpenAI retired '${id}'. Use '${DEFAULT_IMAGE_MODEL}' for images.`);
+  }
+  assertModelNotRetired(`openai/${id}`);
+}
 
 /** Platform-key image prices in USD per million tokens, as OpenAI bills them. Models not listed are BYOK only. */
 export const IMAGE_TOKEN_PRICES: Record<string, { textIn: number; imageIn: number; imageOut: number }> = {
@@ -381,6 +393,7 @@ async function resolveOpenAiMedia(
     throw new ApiError(503, "missing_provider_key", opts.missingKeyMessage);
   }
   const useUpstream = !mock;
+  if (useUpstream && opts.model) assertOpenAiMediaModel(opts.model);
   if (useUpstream && platformKey) opts.checkPlatformPrice?.();
   if (useUpstream) opts.validateUpstream?.();
   if (useUpstream && platformKey && opts.checkPlatformPrice) {
