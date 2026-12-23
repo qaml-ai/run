@@ -343,6 +343,34 @@ describe("provider keys", () => {
     expect(row.getByRole("button", { name: "Copy openai/gpt-5" }).className).toContain("sm:size-5");
   });
 
+  it("keeps a saved retired id readable without offering it as a pasted id", async () => {
+    const pick = vi.fn();
+    render(<ModelCombobox value="openai/gpt-5-nano" onChange={pick} models={[]} aria-label="Pick model" />);
+    const field = screen.getByRole("combobox", { name: "Pick model" });
+    expect(field.textContent).toContain("openai/gpt-5-nano");
+    fireEvent.click(field);
+    const input = await screen.findByPlaceholderText("Search, or paste a model id");
+    for (const id of ["openai/gpt-5-nano", "openai-responses/gpt-5-nano-2025-08-07", "google/gemini-2.5-flash"]) {
+      fireEvent.change(input, { target: { value: id } });
+      const row = await screen.findByRole("option", { name: /Retired · use/ });
+      expect(row.textContent).toContain(id);
+      expect(row.getAttribute("aria-disabled")).toBe("true");
+      expect(screen.queryByText("Use this id")).toBeNull();
+      fireEvent.click(row);
+      expect(pick).not.toHaveBeenCalled();
+    }
+    for (const id of ["openai/gpt-image-1", "gemini/gemini-3-pro-image-preview", "google/text-embedding-004"]) {
+      fireEvent.change(input, { target: { value: id } });
+      const row = await screen.findByRole("option", { name: /Retired/ });
+      expect(row.textContent).toContain(id);
+      expect(row.getAttribute("aria-disabled")).toBe("true");
+      expect(screen.queryByText("Use this id")).toBeNull();
+    }
+    fireEvent.change(input, { target: { value: "custom/gpt-5-nano" } });
+    fireEvent.click(await screen.findByRole("option", { name: /Use this id/ }));
+    expect(pick).toHaveBeenCalledWith("custom/gpt-5-nano");
+  });
+
   it("displays 'At cost via OpenRouter' linking to openrouter.ai/models for OpenRouter models", async () => {
     const deepseek: Model = {
       id: "openrouter/deepseek/deepseek-v4.1-flash-1214",

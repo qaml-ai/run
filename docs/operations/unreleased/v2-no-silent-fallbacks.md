@@ -22,8 +22,8 @@ why. Before, several paths quietly used something else. What changes for callers
 - **Decisions.** The default model is `cloudflare/clef-2`. A question a chat model leaves without usable probabilities is
   `502 decision_answer_missing` (in a batch, that item's `error.code`), never a default or uniform answer.
 - **Images, speech, transcription.** No OpenAI key is `503 missing_provider_key` (no placeholder PNG, silent WAV or
-  made-up transcript). The image model is the one named (`gpt-image-1` is no longer rewritten to
-  `gpt-image-2.5-flare`); on the platform's key an unpriced image model is `400 image_model_unsupported`, and an image
+  made-up transcript). Retired image models are refused even with your own key. On the platform key an unpriced
+  image model is `400 image_model_unsupported`, and an image
   whose response reports no token usage is `502 image_cost_unreported`. Images are billed per token from the reported
   usage (no flat $0.04). Speech and transcription models without a platform price are `400 model_price_unknown`;
   transcription is billed per minute of the reported duration (`502 transcription_duration_unknown` without it), with

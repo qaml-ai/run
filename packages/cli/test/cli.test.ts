@@ -42,6 +42,8 @@ describe("camelrun against the v2 API stub", () => {
     const available = JSON.parse((await cli(["models"])).out) as { id: string }[];
     const all = JSON.parse((await cli(["models", "--all"])).out) as { id: string }[];
     assert.ok(all.length > available.length);
+    assert.ok(!available.some(m => m.id === "openai/gpt-5-nano"));
+    assert.match((await cli(["models", "--all"], { tty: true })).out, /openai\/gpt-5-nano +openai +model_retired +2026-12-11 +openai\/gpt-6-luna/);
   });
 
   it("sends custom sandbox sizes intact and only on agent upsert", async () => {

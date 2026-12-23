@@ -123,7 +123,7 @@ import { persistPiImage } from "./image-storage.ts";
 import { extractNestedResultText } from "./codemode-attachments.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { createProviderRequestHook, responseCost, wasReasoningRetried, type RetriedUsage, type PendingCost } from "./models.ts";
-import { concreteModelId } from "../model-ids.ts";
+import { concreteModelId, retirementOf } from "../model-ids.ts";
 import { assertDelegateAllowed, DELEGATE_TOOL_NAMES, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
 import { DEFAULT_HUMAN_INPUT_TTL_MS } from "../lib/codemode-park-policy.ts";
 import { childPolicy, delegateSandbox, resolveDelegateMaxParallel, THINKING_LEVELS } from "../lib/agent-policy.ts";
@@ -2765,7 +2765,7 @@ export function createCamelRunDelegateExtension(
     const childAgent = await upsertChildAgent(env, tenantStub, existingTarget?.id ?? null, {
       tenantId: config.tenantId,
       key: childKey,
-      model: args.model ?? defCfg?.model ?? config.model,
+      model: args.model ?? retirementOf(defCfg?.model ?? config.model)?.replacement ?? defCfg?.model ?? config.model,
       thinkingLevel,
       keyScope: policy.keyScope,
       instructions: args.instructions ?? defCfg?.instructions ?? config.instructions,

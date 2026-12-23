@@ -264,7 +264,7 @@ export interface Model {
     | "retired"
     | "model_retired"
     | "context_unknown";
-  /** With `model_retired`: the model to move to (camelRun never switches to it for you). */
+  /** With `model_retired`: the provider's replacement for this id. */
   replacement?: string;
   /** With `model_retired`: the day the provider retired it (YYYY-MM-DD). */
   retiredOn?: string;

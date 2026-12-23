@@ -38,6 +38,7 @@ import {
   type SwarmRepoConfig,
 } from "../lib/swarm-repo.ts";
 import { openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
+import { assertModelNotRetired } from "../model-ids.ts";
 import { callTenantRpcOrPending, getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type Env, type QueueMessagePayload, type RunUsage } from "../types.ts";
 import { boundedJson, normalizeTaskNotify, taskNotifyMessage, type TaskNotify } from "../lib/task-notify.ts";
@@ -419,11 +420,11 @@ function redactSwarmTarget(target: SwarmTarget | null): SwarmTarget | null {
 
 function validateSwarmTargetConfig(env: Env, target: SwarmTarget): void {
   const norm = normalizeSwarmTarget(target);
-  if (norm.kind === "config") {
-    validateSwarmWorkerConfig(env, norm.config);
-  } else if (norm.kind === "definition") {
-    validateSwarmWorkerConfig(env, norm.overrides);
-  }
+  if (norm.kind === "agent") return;
+  const config = norm.kind === "config" ? norm.config : norm.overrides;
+  // Reject an explicit model at submission. A previously admitted batch can resume after a retirement.
+  assertModelNotRetired(config.model);
+  validateSwarmWorkerConfig(env, config);
 }
 
 /**

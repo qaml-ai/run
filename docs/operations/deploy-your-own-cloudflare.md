@@ -41,7 +41,7 @@ npm run byo:deploy -- \
   --account-id <your-32-hex-account-id> \
   --token-file ~/.secrets/cf.token \
   --workers-dev \
-  --default-model openrouter/openai/gpt-5 \
+  --default-model openrouter/openai/gpt-6-luna \
   --model-key-file ~/.secrets/openrouter.key \
   --smoke
 ```
@@ -69,7 +69,7 @@ npm run byo:deploy -- \
   --account-id <your-32-hex-account-id> \
   --token-file ~/.secrets/cf.token \
   --domain run.example.com --zone example.com \
-  --default-model openrouter/openai/gpt-5 \
+  --default-model openrouter/openai/gpt-6-luna \
   --model-key-file ~/.secrets/openrouter.key
 ```
 

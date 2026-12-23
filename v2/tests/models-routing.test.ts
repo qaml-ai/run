@@ -107,20 +107,28 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
 
   await t.test("all OpenAI models route to openai-responses by default (platform and BYOK), honoring explicit openai-chat override", async () => {
     const openAiModels = [
-      "openai/gpt-5",
+      "openai/gpt-6-luna",
       "openai/gpt-5.4",
       "openai/gpt-5.3-codex",
       "openai/gpt-6.2-sol",
       "openai/gpt-6.3-astra",
       "gpt-6.3-astra",
-      "openai/o3",
-      "openai/o4-mini",
+      "openai/gpt-6.1-terra",
+      "openai/gpt-5.6-terra",
       "openai/gpt-4.1",
       "openai/gpt-4o",
       "gpt-5.4",
-      "o3",
+      "gpt-6.1-terra",
       "gpt-4.1",
     ];
+
+    for (const model of ["openai/gpt-5", "openai/o3", "openai/o4-mini", "o3", "openai-responses/gpt-5-nano"]) {
+      for (const credentials of [null, { provider: "openai", apiKey: "fixture" }]) {
+        const refused = await resolveEndpoint({ model, credentials });
+        assert.equal(refused.status, 400, model);
+        assert.equal((refused.json.error as { code: string }).code, "model_retired");
+      }
+    }
 
     for (const model of openAiModels) {
       // Platform OPENAI_API_KEY
@@ -166,7 +174,7 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
 
     const providerExpectations: Array<[string, string, string]> = [
       ["deepseek/deepseek-flash", "openai-chat", "https://api.deepseek.com"],
-      ["deepseek/deepseek-chat", "openai-chat", "https://api.deepseek.com"],
+      ["deepseek/deepseek-v4-pro", "openai-chat", "https://api.deepseek.com"],
       ["groq/llama-3.3-70b-versatile", "openai-chat", "https://api.groq.com/openai/v1"],
       ["mistral/mistral-large-latest", "openai-chat", "https://api.mistral.ai/v1"],
       ["together/meta-llama/Llama-3.3-70B-Instruct-Turbo", "openai-chat", "https://api.together.ai/v1"],
@@ -250,7 +258,7 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
 
     // Forced openai-chat on OpenAI reasoning model: uses max_completion_tokens, omits temperature
     const rChatReasoning = await stream({
-      model: "openai/gpt-5",
+      model: "openai/gpt-6-luna",
       temperature: 0.7,
       maxOutputTokens: 512,
       credentials: { provider: "openai", apiKey: "sk-test", baseUrl: `${mockUrl}/v1`, apiStyle: "openai-chat" },
@@ -461,7 +469,7 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
     const openaiModels = await list("?provider=openai");
     assert.ok(openaiModels.length >= 30, `expected >= 30 usable OpenAI models, got ${openaiModels.length}`);
     assert.ok(openaiModels.every((m) => m.available && !m.unavailableReason), "the default lists usable models only");
-    for (const id of ["openai/gpt-5", "openai/gpt-5.4", "openai/gpt-5-mini", "openai/gpt-5.3-codex", "openai/gpt-6.2-sol", "openai/o3", "openai/gpt-4.1"]) {
+    for (const id of ["openai/gpt-6-luna", "openai/gpt-5.4", "openai/gpt-6.1-terra", "openai/gpt-5.3-codex", "openai/gpt-6.2-sol", "openai/gpt-5.6-sol", "openai/gpt-4.1"]) {
       assert.ok(openaiModels.some((m) => m.id === id), `missing ${id}`);
     }
     const astra = openaiModels.find((m) => m.id === "openai/gpt-6.3-astra");
@@ -474,10 +482,11 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
     assert.equal(isReasoningModel("gpt-6.3-astra"), true);
     // Retired ids keep their billing rows but are not offered; chat-latest is refused for the platform's key.
     const allOpenai = await list("?provider=openai&include=unavailable");
-    for (const id of ["o1", "o1-pro", "o3-mini", "o4-mini", "gpt-4", "gpt-4-turbo", "gpt-4.1-nano", "gpt-4o-2024-05-13", "gpt-5-chat-latest", "gpt-5.3-codex-spark"]) {
+    for (const id of ["gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5-pro", "o3", "o3-pro", "o1", "o1-pro", "o3-mini", "o4-mini", "gpt-4", "gpt-4-turbo", "gpt-4.1-nano", "gpt-4o-2024-05-13", "gpt-5-chat-latest", "gpt-5.3-codex-spark"]) {
       assert.ok(!openaiModels.some((m) => m.id === `openai/${id}`), `openai/${id} must not be offered`);
       const row = allOpenai.find((m) => m.id === `openai/${id}`);
-      assert.equal(row?.unavailableReason, "retired", `openai/${id}`);
+      assert.equal(row?.unavailableReason, id === "gpt-5.3-codex-spark" ? "retired" : "model_retired", `openai/${id}`);
+      if (id !== "gpt-5.3-codex-spark") assert.ok(openaiModels.some(m => m.id === row?.replacement));
       assert.equal(row?.available, false);
     }
     const chatLatest = allOpenai.find((m) => m.id === "openai/chat-latest");
@@ -503,7 +512,7 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
 
     // A key scope never falls back to platform keys.
     const scoped = await list("?provider=openai&include=unavailable&keyScope=nothing-here");
-    assert.equal(scoped.find((m) => m.id === "openai/gpt-5")?.unavailableReason, "scope_excludes_platform");
+    assert.equal(scoped.find((m) => m.id === "openai/gpt-6-luna")?.unavailableReason, "scope_excludes_platform");
     assert.equal((await list("?provider=openai&keyScope=nothing-here")).length, 0);
 
     // Full catalog includes xai, anthropic, openrouter, etc.

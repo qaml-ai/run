@@ -37,7 +37,7 @@ A typical AgentCore agent, written with Strands:
 
 ```python
 app = BedrockAgentCoreApp()
-agent = Agent(model="us.anthropic.claude-sonnet-4-5-v1:0",
+agent = Agent(model="us.anthropic.claude-sonnet-5-5",
               system_prompt="You are Acme support. Be brief.",
               tools=[lookup_order])
 
@@ -52,7 +52,7 @@ The camelRun version is a definition:
 curl -X PUT https://run.camelai.com/v2/definitions/support \
   -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
   -d '{
-    "model": "anthropic/claude-sonnet-4.5",
+    "model": "anthropic/claude-sonnet-5-5",
     "instructions": "You are Acme support. Be brief.",
     "tools": [{
       "name": "lookup_order",
@@ -113,7 +113,7 @@ curl -X POST https://run.camelai.com/v2/import/agentcore \
   -d '{
     "region": "us-east-1",
     "credentials": {"accessKeyId": "ASIA...", "secretAccessKey": "...", "sessionToken": "..."},
-    "modelMap": {"us.anthropic.claude-sonnet-4-5-v1:0": "anthropic/claude-sonnet-4.5"},
+    "modelMap": {"us.anthropic.claude-sonnet-5-5": "anthropic/claude-sonnet-5-5"},
     "sessionDefinition": "agentcore-support-agent",
     "dryRun": true
   }'

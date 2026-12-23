@@ -1,5 +1,6 @@
 /** Validate eval sets and grade trial answers without running a command or calling a model. */
 
+import { assertModelNotRetired } from "../model-ids.ts";
 import { apiError } from "../lib/error-codes.ts";
 import {
   MAX_VERIFY_COMMAND_BYTES,
@@ -124,6 +125,7 @@ function validateJudge(g: Record<string, unknown>, field: string): void {
   if (!isPlainObject(g.judge) || !isNonEmptyString(g.judge.model)) {
     invalid(`${field}.judge.model`, "must be a non-empty string. A judge model is required and never implied");
   }
+  assertModelNotRetired(g.judge.model);
   checkKeys(g.judge, `${field}.judge`, ["model"]);
   if (g.passThreshold !== undefined && !inRange(g.passThreshold, 0, 1)) {
     invalid(`${field}.passThreshold`, "must be a number from 0 to 1");

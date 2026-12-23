@@ -214,7 +214,7 @@ export async function initAgent(
   const requestedModel = incoming.model ?? (existing ? undefined : incoming.initialModel);
   // Every create and model change lands here (the API, Hosted MCP, channels, delegated children, the facades): a
   // model its provider retired is refused before anything is written, never replaced.
-  assertModelNotRetired(requestedModel, t.env);
+  if (requestedModel !== "camelrun/default") assertModelNotRetired(requestedModel, t.env);
   const now = Date.now();
   const resolvedCompactOnIdle =
     incoming.compactOnIdle !== undefined

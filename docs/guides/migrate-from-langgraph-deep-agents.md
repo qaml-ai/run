@@ -14,7 +14,7 @@ has two parts:
 
 | Deep Agents | camelRun |
 | --- | --- |
-| `create_deep_agent(model=, system_prompt=)` | A definition: `model`, `instructions`. `anthropic:claude-sonnet-4-5` becomes `anthropic/claude-sonnet-4-5` (or what you pass in `modelMap`) |
+| `create_deep_agent(model=, system_prompt=)` | A definition with `model` and `instructions`. `anthropic:claude-sonnet-5-5` becomes `anthropic/claude-sonnet-5-5`. Use `modelMap` for older ids. |
 | A thread (`thread_id`) and its checkpoints | A keyed agent (`lg-<thread_id>`). Its history is the thread's `messages`; there are no checkpoints to time-travel to, but `POST /v2/agents/:key/fork` forks at a message (`atSeq`) |
 | Virtual filesystem (`ls`, `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `delete`) and `state["files"]` | The agent's camelFS repo and the `files` builtin (`read`, `write`, `edit`, `list_files`, `grep_files`, `delete_file`). `/notes.md` is `notes.md` in the repo, `/workspace/notes.md` in a shell |
 | `execute` with a sandbox backend | The `bash` builtin: a Linux workspace on the same repo. It has **no egress allowlist**: commands can reach the public internet. Add it with `"builtins": ["bash"]` |
@@ -40,7 +40,7 @@ def lookup_order(order_id: str) -> dict:
     return orders.get(order_id)
 
 agent = create_deep_agent(
-    model="anthropic:claude-sonnet-4-5",
+    model="anthropic:claude-sonnet-5-5",
     tools=[lookup_order],
     system_prompt="You help with orders.",
     interrupt_on={"lookup_order": True},
@@ -93,7 +93,7 @@ curl -X POST https://run.camelai.com/v2/import/langgraph \
     "url": "https://my-deployment.us.langgraph.app",
     "apiKey": "'"$LANGSMITH_API_KEY"'",
     "dryRun": true,
-    "modelMap": {"anthropic:claude-sonnet-4-5": "anthropic/claude-sonnet-4-5"}
+    "modelMap": {"anthropic:claude-sonnet-4-5": "anthropic/claude-sonnet-5-5"}
   }'
 ```
 

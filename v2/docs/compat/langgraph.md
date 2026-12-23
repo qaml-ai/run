@@ -15,8 +15,8 @@ Tenant API key only (`cr_live_...`; agent and OAuth tokens get `403`). Body (at 
   "dryRun": false,
   "threads": { "limit": 25, "offset": 0 },
   "include": { "assistants": true, "threads": true, "store": true, "crons": true },
-  "modelMap": { "anthropic:claude-sonnet-4-5": "anthropic/claude-sonnet-4-5" },
-  "defaultModel": "optional",
+  "modelMap": { "anthropic:claude-sonnet-4-5": "anthropic/claude-sonnet-5-5" },
+  "defaultModel": "azure/gpt-6-luna",
   "builtins": ["bash"],
   "prefix": "lg-"
 }

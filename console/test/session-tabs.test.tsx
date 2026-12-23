@@ -341,7 +341,7 @@ describe("SessionTabs", () => {
   it("keeps a model on the agent and links its definition to the agent page", async () => {
     renderSessionTabs("/settings");
 
-    await screen.findByLabelText("Model");
+    expect((await screen.findByLabelText("Model")).textContent).toBe("anthropic/claude-sonnet-5-5");
     expect(screen.queryByRole("button", { name: "Use the default model" })).toBeNull();
     // The header's meta line and the Settings intro link it (Details no longer repeats it).
     const links = screen.getAllByRole("link", { name: "support-agent" });

@@ -115,7 +115,11 @@ test("only the Worker entries import tenant-do.ts or agent-do.ts at runtime", ()
 
 test("model-ids.ts reaches neither the model catalog nor pi-ai at runtime", () => {
   const all = new Map(sources().map((s) => [s.file, s.text]));
-  const allowed = new Set(["model-ids.ts", "pi-ai-openai-ids.generated.ts", "types.ts"]);
+  // The same retirement data feeds Console and the installer. Enforce that it stays a leaf with zero imports.
+  const retirements = "../../shared/model-retirements.ts";
+  all.set(retirements, readFileSync(join(SRC, retirements), "utf8"));
+  assert.deepEqual(runtimeImports(all.get(retirements)!, retirements), []);
+  const allowed = new Set(["model-ids.ts", "pi-ai-openai-ids.generated.ts", "types.ts", retirements]);
   const seen = new Set<string>();
   const visit = (file: string) => {
     if (seen.has(file)) return;

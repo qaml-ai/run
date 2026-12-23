@@ -56,7 +56,7 @@ export type CompactModelRow = readonly [
 // Custom/legacy non-pi-ai entries + compact OpenRouter table (avoids 307 KiB openrouter.json bundle bloat).
 const STATIC_CATALOG_ROWS: readonly CompactModelRow[] = [
   // Retired from pi-ai 1.7.0 (it dropped these from its openai and azure catalogs, and two Gemini previews)
-  // but still named by existing agents, which keep running. Prices, context windows and output limits are
+  // but still needed to price historical usage. Prices, context windows and output limits are
   // pi-ai 1.6.0 verbatim. Without these rows a retired model silently priced at the $0.50/$2 per Mtok default
   // (o1-pro is really $150/$600). Rows are deduped after pi-ai, so a future pi-ai that re-adds one wins.
   ["openai","gpt-4",0,8192,8192,0,30,60,0,0],
@@ -88,8 +88,7 @@ const STATIC_CATALOG_ROWS: readonly CompactModelRow[] = [
   ["anthropic","claude-3-5-haiku-latest",0,200000,8192,1,0.8,4,0.08,1.0],
   ["anthropic","claude-sonnet-4-0",1,200000,64000,1,3,15,0.3,3.75],
   ["openrouter","meta/muse-ember",0,1048576,32768,1,0.1,0.5,0.004,0.125],
-  // Muse Ember 1.1: only the :free id has OpenRouter endpoints (Dec 2026). Reasoning is mandatory on it, so 1 here:
-  // an unset thinking level is sent as "low" (defaultThinkingLevel), never the "none" OpenRouter refuses.
+  // Historical free variant. The live OpenRouter list determines endpoint availability.
   ["openrouter","meta/muse-ember-1.1:free",1,1048576,524288,1,0,0],
   ["openrouter","google/gemini-4-carbon",1,1048576,65536,1,2,10,0.1,0.1875],
   ["openrouter","deepseek/deepseek-v4.1-flash",1,1048576,131072,1,0.15,0.6,0.003],

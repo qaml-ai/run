@@ -10,7 +10,7 @@ import { configOverrides as replayOverrides, type ConfigOverrides as ReplayOverr
 import { apiError } from "../lib/error-codes.ts";
 import { composeInstructionsWithLanguage } from "../lib/language.ts";
 import { redactSecretPatterns } from "../lib/secret-patterns.ts";
-import { parsePiModelRef } from "../model-ids.ts";
+import { assertModelNotRetired, parsePiModelRef, retirementOf } from "../model-ids.ts";
 import { redactTranscriptText } from "../ops-transcripts.ts";
 import { sendsInstructionsVerbatim } from "../pi/agent-change.ts";
 import { extractTextContent } from "../pi/migrate.ts";
@@ -26,6 +26,7 @@ export { replayOverrides, type ReplayOverrides };
 export function assertReplayModel(env: Env, model: string) {
   // Server-side search cannot be intercepted by a recorded tool dispatcher. Require a concrete
   // inference model and disable the OpenRouter account's web plugin on every request (pi/models.ts).
+  assertModelNotRetired(model, env);
   const { provider, modelId } = parsePiModelRef(model, env);
   if (!["mock", "azure", "openai", "anthropic", "gemini", "openrouter", "xai", "openai-codex"].includes(provider) ||
       /:online|search|sonar|perplexity|@preset/i.test(modelId) ||
@@ -104,7 +105,7 @@ export async function prepareRecordedCase(
       agentId: cfg.id, runId, turn: point.turn, atSeq: point.atSeq,
       original: { text: redactSecretPatterns(run.text ?? "").slice(0, EVAL_OUTPUT_EXCERPT_CHARS), calls: rounds.flat().map(r => r.call.name) },
     },
-    model: overrides.model ?? cfg.model, keyScope: cfg.keyScope, thinkingLevel: overrides.thinkingLevel ?? cfg.thinkingLevel,
+    model: overrides.model ?? retirementOf(cfg.model)?.replacement ?? cfg.model, keyScope: cfg.keyScope, thinkingLevel: overrides.thinkingLevel ?? cfg.thinkingLevel,
     instructions, tools, prefix, rounds, changed,
   };
   const json = JSON.stringify(input);

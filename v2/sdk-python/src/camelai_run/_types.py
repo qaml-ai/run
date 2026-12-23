@@ -61,6 +61,8 @@ class Model(TypedDict, total=False):
     cost: Optional[JSONObject]
     available: bool
     unavailableReason: str
+    retiredOn: str
+    replacement: str
 
 
 class OtelExportStatus(TypedDict):

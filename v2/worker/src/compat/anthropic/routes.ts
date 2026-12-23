@@ -49,7 +49,7 @@ import { deniedWritePath, type WorkspaceAccess } from "../../lib/workspace-acces
 import { parseDomainEntry } from "../../lib/web-tool-policy.ts";
 import { CamelFsClient, useCloudflareCamelfsBackend } from "../../camelfs.ts";
 import { hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
-import { DEFAULT_MODEL_ID } from "../../model-ids.ts";
+import { retirementOf, storedModelId } from "../../model-ids.ts";
 import { getTenantStub, isMissingRpcMethod } from "../../tenant-rpc.ts";
 import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type McpServerSpec, type RunFile, type RunRecord } from "../../types.ts";
 import {
@@ -89,6 +89,7 @@ import {
   restoreRedactedMcpUrls,
   sessionActiveSeconds,
   sessionAgentSnapshot,
+  withActiveStoredModel,
   sumUsage,
   toolResultAnswer,
   TOOLSET_TYPE,
@@ -420,7 +421,7 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
     const prevDef = await cma.tenant.getDefinition(e.slug);
     // The copies' new servers get the session's vault credentials too.
     if (doc.vaults?.ids.length && def.mcpServers?.length) def.mcpServers = await bindRosterDefinition(cma, doc, e.slug, def.mcpServers);
-    await cma.tenant.upsertDefinition(e.slug, {
+    await refreshRosterDefinition(cma, e.slug, {
       ...def,
       ...(prevDef?.config.model ? { model: prevDef.config.model } : {}),
       ...(prevDef?.config.skills ? { skills: prevDef.config.skills } : {}),
@@ -545,10 +546,16 @@ async function syncSessionVaults(cma: Cma, doc: SessionDoc): Promise<void> {
     const defServers = def?.config.mcpServers ?? [];
     if (!def || defServers.length === 0) continue;
     if (!(await vaultBindingChanged(cma, { ids: vaults.ids, bound: bindingOf(doc.vaults!.bound, e.slug) }, defServers))) continue;
-    await cma.tenant.upsertDefinition(e.slug, { ...def.config, mcpServers: await bindRosterDefinition(cma, doc, e.slug, defServers) });
+    await refreshRosterDefinition(cma, e.slug, { ...def.config, mcpServers: await bindRosterDefinition(cma, doc, e.slug, defServers) });
     changed = true;
   }
   if (changed) await saveSession(cma, doc);
+}
+
+/** Tool and vault updates re-save an existing roster entry. Resolve retired pins without changing the session snapshot. */
+function refreshRosterDefinition(cma: Cma, slug: string, config: AgentUpsertInput) {
+  const retired = retirementOf(config.model, cma.env);
+  return cma.tenant.upsertDefinition(slug, retired ? { ...config, model: retired.replacement } : config);
 }
 
 /** A multiagent session's bindings of its roster definitions (the `<slug>/<server>` keys). */
@@ -1221,7 +1228,7 @@ async function authorizeSession(
   const authorized = await authorize(cma, scope, id.ok
     ? {
         docs: [{ namespace: NS_SESSION, id: id.value }],
-        ...(run ? { run: { ...run, requireDoc: 0, idOrKey: `cma_${id.value}`, defaultModel: cma.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID } } : {}),
+        ...(run ? { run: { ...run, requireDoc: 0, idOrKey: `cma_${id.value}`, defaultModel: storedModelId(undefined, cma.env) } } : {}),
       }
     : {});
   try {
@@ -1435,7 +1442,7 @@ async function refillSpare(cma: Cma, warmedId: string | null, warmedCall: Promis
  */
 async function prepareImages(cma: Cma, doc: SessionDoc, images: ReturnType<typeof parseUserContent>["images"]): Promise<RunFile[]> {
   const stub = getAgentStub(cma.env, doc.camelAgentId);
-  const { model } = await stub.getState();
+  const model = storedModelId((await stub.getState()).model, cma.env);
   const providers = await cma.tenant.listProviders().catch(() => []);
   const declared = Object.fromEntries(providers.map((p) => [p.provider, p.models]));
   const accepts = modelImageInput(model, cma.env, declared);
@@ -1509,7 +1516,7 @@ async function prepareEvent(cma: Cma, doc: SessionDoc, kind: PreparedKind): Prom
       credKind: "tenant",
       tokenHash: cma.tokenHash,
       idOrKey: doc.camelKey,
-      defaultModel: cma.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+      defaultModel: storedModelId(undefined, cma.env),
       operation: operations[i],
       includeProviderCredentials: last && kind === "run",
       ...(last && preacquireRunId ? { preacquireRunId, allowQueue: true } : {}),
@@ -1548,7 +1555,8 @@ async function applySystemMessages(cma: Cma, doc: SessionDoc, events: unknown[],
   const indexes = events.flatMap((e, i) => ((e as Json | null)?.type === "system.message" ? [i] : []));
   if (indexes.length === 0) return out;
   const parsed = indexes.map((i) => ({ i, content: parseSystemMessage(events[i] as Json) }));
-  assertModelTakesSystemMessages(String(((doc.session.agent as Json).model as Json | undefined)?.id ?? ""));
+  const agent = withActiveStoredModel(doc.session.agent as Json);
+  assertModelTakesSystemMessages(String((agent.model as Json | undefined)?.id ?? ""));
   // While a call waits on the caller, each must come after a tool result or confirmation in the same request, as at
   // Anthropic (that answer resumes the turn the message goes with).
   const answeredBefore = (i: number) => events.slice(0, i).some((e) => {
@@ -3227,6 +3235,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const env = envDoc.environment;
     if (env.archived_at) throw invalid(`Environment '${String(env.id)}' is archived`);
     let agent = await resolveAgentVersion(cma, agentDoc, version, wanted !== null ? (authorized.docs[2] ?? null) : undefined);
+    agent = withActiveStoredModel(agent);
     if (overrides) {
       const patch: Json = {};
       for (const k of ["mcp_servers", "model", "skills", "system", "tools"]) if (overrides[k] !== undefined) patch[k] = overrides[k];
@@ -3249,12 +3258,12 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         seenVersion.add(vid);
         const v = (await cma.tenant.compatGet(NS_AGENT_VERSION, vid)) as Json | null;
         if (!v) throw invalid(`multiagent: agent '${String(e.id)}' version ${String(e.version)} not found`);
-        rostered.push(v);
+        rostered.push(withActiveStoredModel(v));
       }
       await withRoster(cma, agent);
     }
     const snapshot = sessionAgentSnapshot(agent);
-    // An agent saved before its model was retired: refused (model_retired, with the replacement) before the session exists.
+    // Session overrides are explicit model choices and still have to pass validation.
     assertManagedModelNotRetired(String((snapshot.model as Json | undefined)?.id ?? ""));
     budgetToUsd(body.budget); // validates
     const id = idemId ?? newId("sesn");

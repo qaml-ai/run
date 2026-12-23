@@ -19,7 +19,7 @@ import {
   type AgentDetail, type AgentSummary, type BuiltinSuite, type Definition, type DefinitionConfig, type McpServerSpec,
 } from "@/lib/api";
 import { revealSoon } from "@/lib/focus";
-import { useAccountDefault } from "@/lib/default-model";
+import { modelForDraft, useAccountDefault } from "@/lib/default-model";
 import { parseSize, type SizeDraft } from "@/lib/sandbox-size";
 import { DEFAULT_TOOLS } from "@/lib/tools";
 import { cn, isHttpUrl, sameItems } from "@/lib/utils";
@@ -134,7 +134,7 @@ export async function agentSetup(agentId: string): Promise<{ key: string; config
   const masked = (value: unknown) => JSON.stringify(value ?? null).includes("***");
   const skipped: string[] = [];
   const config: DefinitionConfig = {
-    ...(agent.model ? { model: agent.model } : {}),
+    ...(agent.model ? { model: modelForDraft(agent.model) } : {}),
     ...(agent.instructions ? { instructions: agent.instructions } : {}),
     builtins: agent.builtins ?? [],
     ...(agent.keyScope ? { keyScope: agent.keyScope } : {}),
@@ -203,7 +203,8 @@ export function DefinitionSheet({
   const [slug, setSlug] = useState(startSlug);
   // A definition with this name that the list didn't show, found by the check right before creating.
   const [taken, setTaken] = useState<Definition>();
-  const [model, setModel] = useState(cfg.model ?? "");
+  const startModel = modelForDraft(cfg.model);
+  const [model, setModel] = useState(startModel);
   const accountDefault = useAccountDefault();
   const [instructions, setInstructions] = useState(cfg.instructions ?? "");
   const [builtins, setBuiltins] = useState<BuiltinSuite[]>(startTools);
@@ -237,7 +238,7 @@ export function DefinitionSheet({
   const invalid = spendInvalid || serversInvalid;
 
   // Anything typed or picked is an edit: every way out but Save asks before dropping it.
-  const edited = !!fromAgent || !!size.edit || size.invalid || serversTouched || credentials !== undefined || model !== (cfg.model ?? "") || instructions.trim() !== (cfg.instructions ?? "").trim()
+  const edited = !!fromAgent || !!size.edit || size.invalid || serversTouched || credentials !== undefined || model !== startModel || instructions.trim() !== (cfg.instructions ?? "").trim()
     || !sameItems(builtins, startTools) || !sameAmount(spend, startSpend) || keySet.trim() !== (cfg.keyScope ?? "");
   const dirty = name !== startSlug || edited;
   const guard = useSheetGuard(

@@ -97,10 +97,12 @@ describe("byo-deploy safety guards and helpers", () => {
   });
 
   it("maps keyed and keyless --default-model prefixes", () => {
-    assert.equal(modelSecretName("openrouter/openai/gpt-5"), "OPENROUTER_API_KEY");
-    assert.equal(modelSecretName("openai/gpt-5"), "OPENAI_API_KEY");
+    assert.equal(modelSecretName("openrouter/openai/gpt-6-luna"), "OPENROUTER_API_KEY");
+    assert.equal(modelSecretName("openai/gpt-6-luna"), "OPENAI_API_KEY");
     assert.equal(modelSecretName("anthropic/claude-opus-4-6"), "ANTHROPIC_API_KEY");
-    assert.equal(modelSecretName("gemini/gemini-2.5-pro"), "GEMINI_API_KEY");
+    assert.equal(modelSecretName("gemini/gemini-3.8-flash"), "GEMINI_API_KEY");
+    assert.throws(() => modelSecretName("openai/gpt-5"), /Retired.*openai\/gpt-6.2-sol/);
+    assert.throws(() => modelSecretName("google/gemini-2.5-pro"), /Retired.*gemini\/gemini-3.8-flash/);
     assert.equal(modelSecretName("mock/default"), null);
     assert.equal(modelSecretName("mock"), null);
     assert.equal(modelSecretName("cloudflare/typesafe/jev-1.14.0"), null);
@@ -144,7 +146,7 @@ describe("byo-deploy config rendering", () => {
         accountId: FAKE_ACCOUNT,
         mode: { kind: "workers-dev", subdomain: "myorg" },
         publicHost: host,
-        defaultModel: "openrouter/openai/gpt-5",
+        defaultModel: "openrouter/openai/gpt-6-luna",
         d1DatabaseId: "11111111-2222-3333-4444-555555555555",
         configOutDir: join(dir, "configs"),
       });
@@ -165,7 +167,7 @@ describe("byo-deploy config rendering", () => {
       assert.equal(apiVars.WAG_ISSUER_BASE_URL, `https://${host}/v2`);
       assert.equal(apiVars.WAG_ISSUER_MODE, "deployment");
       assert.equal(apiVars.VOICE_PUBLIC_URL, `https://${host}`);
-      assert.equal(apiVars.DEFAULT_MODEL, "openrouter/openai/gpt-5");
+      assert.equal(apiVars.DEFAULT_MODEL, "openrouter/openai/gpt-6-luna");
       assert.equal(apiVars.OPS_REPORT_SOURCE, "d1");
 
       const ingVars = rendered.ingress.vars as Record<string, string>;
@@ -525,7 +527,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
       accountId: FAKE_ACCOUNT,
       tokenFile,
       mode: { kind: "workers-dev" },
-      defaultModel: "openrouter/openai/gpt-5",
+      defaultModel: "openrouter/openai/gpt-6-luna",
       modelKeyFile: keyFile,
       stateDir,
       noD1: false,
@@ -1032,7 +1034,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
             accountId: FAKE_ACCOUNT,
             tokenFile,
             mode,
-            defaultModel: "openai/gpt-5",
+            defaultModel: "openai/gpt-6-luna",
             modelKeyFile: keyFile,
             stateDir,
             noD1: mode.kind === "workers-dev",

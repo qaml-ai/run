@@ -54,7 +54,7 @@ import {
   type CoreMemoryPrefix,
   type MemoryCtx,
 } from "../memory-stores.ts";
-import { parsePiModelRef } from "../model-ids.ts";
+import { parsePiModelRef, storedModelId } from "../model-ids.ts";
 import {
   DREAM_MAX_CHUNKS,
   dreamChunkBudgetChars,
@@ -1006,6 +1006,7 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
     }
 
     const spec = JSON.parse(row.spec_json) as DreamJobSpec;
+    spec.model = storedModelId(spec.model, t.env);
     const tenant = getTenantStub(t.env, spec.tenantId);
     const dreamCtx = { env: t.env, tenantId: spec.tenantId, tenant };
     const memCtx: MemoryCtx = { env: t.env, tenantId: spec.tenantId, tenant };

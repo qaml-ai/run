@@ -12,7 +12,7 @@ import { languageInput } from "../lib/language.ts";
 import { tenantKeyAuth, assertScope, canReceiveAgentToken, CREDENTIAL_SCOPES } from "../lib/scopes.ts";
 import { assertCredentialConfig, referencesMcpCredential } from "../credentials/native-shared.ts";
 import { requestsDefaultModel, type PlatformBilling } from "../starter-credit.ts";
-import { assertModelNotRetired, concreteModelId, getProviderLookupCandidates } from "../model-ids.ts";
+import { assertModelNotRetired, getProviderLookupCandidates, retirementOf, storedModelId } from "../model-ids.ts";
 import { foldAgentKey, prefixRangeEnd } from "../lib/agent-key-prefix.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../lib/browser-defaults.ts";
 import { ApiError, extractApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput, type AuthContext, type ProviderCredentials } from "../types.ts";
@@ -142,7 +142,7 @@ export async function acquireSlot(
     console.warn({event:"abuse_admission_fail_open",tenantId:readProfileOrNull(t)?.id,method:"acquireSlot"});
   }
   const profile = readProfileOrNull(t);
-  const defaultModel = profile ? starterModelSettings(t, profile).defaultModel : concreteModelId("camelrun/default", t.env);
+  const defaultModel = profile ? starterModelSettings(t, profile).defaultModel : storedModelId("camelrun/default", t.env);
   // A delayed turn needs the credential for its scope at execution time. Read it with the lease.
   const prefetchedProvider = prefetchDefaultFor && await prefetchProvider(t, defaultModel, prefetchDefaultFor.keyScope);
   const acquire = () => acquireSlotSync(t, profile, runId, agentId, ttlMs, opts);
@@ -633,6 +633,8 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       parent = defRow;
       defCfg = JSON.parse(defRow.config_json) as AgentUpsertInput;
       normalizeStoredToolLists(defCfg);
+      const retired = retirementOf(defCfg.model);
+      if (retired) defCfg.model = retired.replacement;
       if (v3?.withoutCredentials) assertNoStoredCredentials(defCfg);
       if (verifiedKey && (v3 || referencesMcpCredential(defCfg))) assertCredentialConfig(tenantKeyAuth(verifiedKey.auth), defCfg);
     }
@@ -654,11 +656,10 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     const requestedModel = params.input.model ?? defCfg?.model ?? existing?.model;
     const followsDefault = requestsDefaultModel(requestedModel);
     const model = followsDefault ? settings.defaultModel : requestedModel!;
-    const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
-    // A create, or an update that names a model (itself or through its definition), on a model its provider retired
-    // is refused before anything is written. An update that leaves a retired model alone (to change its model
-    // elsewhere, or anything else) goes through; that agent's runs fail with model_retired until its model changes.
-    if (created || params.input.model !== undefined || defCfg?.model !== undefined) assertModelNotRetired(concrete);
+    // Check explicit choices before the index write. Keep old pins intact for compare-and-set and resolve them
+    // for provider selection, just as AgentDO resolves them before starting a new run.
+    if (!followsDefault) assertModelNotRetired(params.input.model);
+    const concrete = storedModelId(model, { DEFAULT_MODEL: params.defaultModel });
     const keyScope =
       params.input.keyScope !== undefined
         ? (params.input.keyScope?.trim() || null)
@@ -956,7 +957,7 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
   }
 
   const wantProvider = params.includeProviderCredentials ?? Boolean(params.preacquireRunId);
-  const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
+  const concrete = storedModelId(model, { DEFAULT_MODEL: params.defaultModel });
   const prefetchedProvider = wantProvider ? await prefetchProvider(t, concrete, keyScope) : undefined;
 
   // A run start is admitted here, in the same call, instead of by the agent's own admitAbuseRun round trip. Before
@@ -1151,7 +1152,7 @@ export function agentListMapper(t: Tenant, defaultModel: string, now: number) {
     id: r.id,
     key: r.agent_key,
     model: r.model,
-    effectiveModel: requestsDefaultModel(r.model) ? defaultModel : concreteModelId(r.model, t.env),
+    effectiveModel: requestsDefaultModel(r.model) ? defaultModel : storedModelId(r.model, t.env),
     keyScope: r.key_scope ?? null,
     repoId: r.repo_id,
     branch: r.branch,

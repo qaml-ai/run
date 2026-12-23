@@ -1,8 +1,7 @@
 /**
  * A model its provider retired, end to end in workerd: listed unavailable with its replacement; refused with
  * `400 model_retired` on the native API (agents, runs, default model, definitions), Claude Managed Agents (agents,
- * sessions) and OpenAI Agents (agents, sessions); and an agent saved before the retirement fails its next run with the
- * same error, on the run, without a request to the provider and without another model in its place.
+ * sessions) and OpenAI Agents (agents, sessions). Saved model choices resolve to their active replacement for new work.
  */
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -20,8 +19,8 @@ const HAIKU_55 = "anthropic/claude-haiku-5-5";
 const MESSAGE = "Claude Haiku 3.5 (`anthropic/claude-3-5-haiku-latest`) was retired by Anthropic; use `anthropic/claude-haiku-5-5`";
 const RETIRED = { code: "model_retired", message: MESSAGE, replacement: HAIKU_55 };
 
-test("retired models: listed with the replacement, refused everywhere they are named, never substituted", { timeout: 180_000 }, async (t) => {
-  // The tenant's own Anthropic endpoint: any request reaching it would be a request to the retired model (or another).
+test("retired models: explicitly naming one fails, saved preferences use the replacement", { timeout: 180_000 }, async (t) => {
+  // The tenant's own Anthropic endpoint serves only the replacement. Count every attempt, including failed ones.
   const upstreamRequests: Array<{ path: string; model?: unknown }> = [];
   const upstream = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -31,6 +30,19 @@ test("retired models: listed with the replacement, refused everywhere they are n
       model = (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { model?: unknown }).model;
     } catch {}
     upstreamRequests.push({ path: req.url ?? "", model });
+    if (model === "claude-haiku-5-5") {
+      const event = (type: string, data: object = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(
+        event("message_start", { message: { id: "msg_1", type: "message", role: "assistant", content: [], model, stop_reason: null, usage: { input_tokens: 11, output_tokens: 0 } } }) +
+        event("content_block_start", { index: 0, content_block: { type: "text", text: "" } }) +
+        event("content_block_delta", { index: 0, delta: { type: "text_delta", text: "replacement reply" } }) +
+        event("content_block_stop", { index: 0 }) +
+        event("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } }) +
+        event("message_stop"),
+      );
+      return;
+    }
     res.writeHead(500, { "content-type": "application/json" });
     res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "fixture: no request expected" } }));
   });
@@ -127,36 +139,47 @@ test("retired models: listed with the replacement, refused everywhere they are n
     assert.deepEqual(await expectRetired(await call("/v2/runs", { method: "POST", body: { model: HAIKU_35, input: "hi" } }), "stateless run"), { error: RETIRED });
     assert.deepEqual(await expectRetired(await call("/v2/settings", { method: "PATCH", body: { defaultModel: HAIKU_35 } }), "default"), { error: RETIRED });
     assert.deepEqual(await expectRetired(await call("/v2/definitions/haiku-def", { method: "PUT", body: { model: HAIKU_35 } }), "definition"), { error: RETIRED });
+    // Before adapter setup, even when the runtime has no channel binding.
+    assert.deepEqual(await expectRetired(await call("/v2/channels", {
+      method: "POST", body: { kind: "telegram", agentConfig: { model: HAIKU_35 } },
+    }), "channel creation"), { error: RETIRED });
     assert.equal(upstreamRequests.length, 0, JSON.stringify(upstreamRequests));
   });
 
-  await t.test("an agent saved before the retirement fails its next run with model_retired, on the run", async () => {
+  await t.test("an agent saved before retirement runs only on its replacement", async () => {
     const res = await call("/v2/agents/legacy-haiku", { method: "PUT", body: { model: HAIKU_55 } });
     assert.equal(res.status, 201, await res.clone().text());
     const { id } = (await res.json()) as { id: string };
     assert.equal((await call("/_test/pin-agent-model", { method: "POST", body: { agentId: id, model: HAIKU_35 } })).status, 200);
     // The agent still reads and can be fixed: an update that leaves the model alone goes through.
     assert.equal((await call("/v2/agents/legacy-haiku", { method: "PUT", body: { instructions: "Be brief." } })).status, 200);
+    const updated = await (await call("/v2/agents/legacy-haiku", { method: "PUT", body: {} })).json() as {
+      model: string; effectiveModel: string;
+    };
+    assert.equal(updated.model, HAIKU_35);
+    assert.equal(updated.effectiveModel, HAIKU_55);
 
     const run = await call("/v2/agents/legacy-haiku/runs", { method: "POST", body: { prompt: "hello", wait: true } });
     const text = await run.text();
     assert.ok(run.status < 300, text);
-    const record = JSON.parse(text) as { id: string; status: string; error?: { code: string; message: string } };
-    assert.equal(record.status, "failed");
-    assert.deepEqual(record.error, { code: "model_retired", message: MESSAGE });
-    const listed = (await (await call(`/v2/agents/legacy-haiku/runs`)).json()) as { runs?: Array<{ id: string; error?: { code: string } }> } | Array<{ id: string; error?: { code: string } }>;
+    const record = JSON.parse(text) as { id: string; status: string; text: string; error: unknown };
+    assert.equal(record.status, "completed", text);
+    assert.equal(record.error, null);
+    assert.equal(record.text, "replacement reply");
+    type Listed = { id: string; status: string };
+    const listed = (await (await call("/v2/agents/legacy-haiku/runs")).json()) as { runs?: Listed[] } | Listed[];
     const runs = Array.isArray(listed) ? listed : listed.runs ?? [];
-    assert.equal(runs.find((r) => r.id === record.id)?.error?.code, "model_retired", "the run keeps the error");
-    // Nothing reached the provider, under the retired id or any other.
-    assert.equal(upstreamRequests.length, 0, JSON.stringify(upstreamRequests));
+    assert.equal(runs.find((r) => r.id === record.id)?.status, "completed");
+    assert.deepEqual(upstreamRequests.splice(0).map((r) => r.model), ["claude-haiku-5-5"]);
 
-    // Moving the agent to the replacement is the caller's change; afterwards it runs on the model it names.
+    // An explicit change still wins.
     assert.equal((await call("/v2/agents/legacy-haiku", { method: "PUT", body: { model: "mock/echo" } })).status, 200);
     const fixed = (await (await call("/v2/agents/legacy-haiku/runs", { method: "POST", body: { prompt: "hello again", wait: true } })).json()) as { status: string };
     assert.equal(fixed.status, "completed");
+    assert.equal(upstreamRequests.length, 0, JSON.stringify(upstreamRequests));
   });
 
-  await t.test("Claude Managed Agents: agent create and update, and a session on a retired agent, return model_retired", async () => {
+  await t.test("Claude Managed Agents: explicit selections fail and saved agents start sessions with the replacement", async () => {
     const cma = (path: string, method: string, body?: unknown) => worker.fetch(`${origin}/anthropic/v1${path}`, {
       method,
       headers: {
@@ -183,9 +206,28 @@ test("retired models: listed with the replacement, refused everywhere they are n
     assert.equal(envRes.status, 200, await envRes.clone().text());
     const env = (await envRes.json()) as { id: string };
     assert.equal((await call("/_test/pin-cma-agent-model", { method: "POST", body: { tenantId, agentId: agent.id, model: "claude-3-5-haiku-latest" } })).status, 200);
-    await retiredError(await cma("/sessions", "POST", { agent: agent.id, environment_id: env.id }), "cma session");
+    await retiredError(await cma("/sessions", "POST", {
+      agent: { type: "agent_with_overrides", id: agent.id, model: "claude-3-5-haiku-latest" },
+      environment_id: env.id,
+    }), "cma session override");
     const sessions = (await (await cma("/sessions", "GET")).json()) as { data: unknown[] };
     assert.equal(sessions.data.length, 0, "no session was created");
+    assert.equal(upstreamRequests.length, 0, JSON.stringify(upstreamRequests));
+
+    const created = await cma("/sessions", "POST", { agent: agent.id, environment_id: env.id });
+    assert.equal(created.status, 200, await created.clone().text());
+    const session = await created.json() as { id: string; agent: { model: { id: string } } };
+    assert.equal(session.agent.model.id, "claude-haiku-5-5");
+    const native = await (await call(`/v2/agents/cma_${session.id}`)).json() as { model: string };
+    assert.equal(native.model, HAIKU_55);
+    const deployment = await cma("/deployments", "POST", {
+      name: "stored-haiku", agent: { type: "agent", id: agent.id, version: agent.version }, environment_id: env.id,
+      initial_events: [{ type: "user.message", content: [{ type: "text", text: "hello" }] }],
+    });
+    assert.equal(deployment.status, 200, await deployment.clone().text());
+    assert.equal(((await deployment.json()) as { agent: { version: number } }).agent.version, agent.version);
+    const source = await (await cma(`/agents/${agent.id}`, "GET")).json() as { model: { id: string } };
+    assert.equal(source.model.id, "claude-3-5-haiku-latest", "the saved agent version is unchanged");
     assert.equal(upstreamRequests.length, 0, JSON.stringify(upstreamRequests));
   });
 
@@ -200,5 +242,52 @@ test("retired models: listed with the replacement, refused everywhere they are n
       assert.equal(res.error.message, MESSAGE, path);
     }
     assert.equal(upstreamRequests.length, 0, JSON.stringify(upstreamRequests));
+  });
+
+  await t.test("a saved definition supplies its replacement without rewriting the original model", async () => {
+    const slug = "legacy-definition";
+    const saved = await call(`/v2/definitions/${slug}`, { method: "PUT", body: { model: "mock/echo" } });
+    assert.equal(saved.status, 200, await saved.clone().text());
+    assert.equal((await call("/_test/pin-definition-model", { method: "POST", body: { tenantId, slug, model: HAIKU_35 } })).status, 200);
+    const created = await call("/v2/agents/from-definition", { method: "PUT", body: { definition: slug } });
+    assert.equal(created.status, 201, await created.clone().text());
+    assert.equal(((await created.json()) as { model: string }).model, HAIKU_55);
+    const source = await (await call(`/v2/definitions/${slug}`)).json() as { config: { model: string } };
+    assert.equal(source.config.model, HAIKU_35);
+    assert.equal(upstreamRequests.length, 0, JSON.stringify(upstreamRequests));
+  });
+
+  await t.test("v3 compares a retired parent with its effective model before pagination and reset", async () => {
+    const slug = "legacy-parent";
+    const post = (path: string, body: object) => call("/v3/" + path, { method: "POST", body });
+    const parent = await post("agents", { slug, model: "mock/echo" });
+    assert.ok(parent.ok, await parent.clone().text());
+    const session = await post("sessions", { key: "legacy-session", agent: slug });
+    assert.ok(session.ok, await session.clone().text());
+    const { id } = await session.json() as { id: string };
+    assert.equal((await call("/_test/pin-definition-model", { method: "POST", body: { tenantId, slug, model: "OpenAI-Responses/GPT-5" } })).status, 200);
+    const reset = await post("sessions/reset-models", { modelDiffers: true, agent: slug });
+    assert.ok(reset.ok, await reset.clone().text());
+    assert.equal((await reset.json() as { switched: number }).switched, 1);
+    for (const scope of ["agent=" + slug, "prefix=legacy-session"]) {
+      const result = await call("/v3/sessions?modelDiffers=true&" + scope);
+      assert.equal((await result.json() as { total: number }).total, 0);
+    }
+    const preview = await post("sessions/reset-models", { ids: [id], dryRun: true });
+    assert.equal((await preview.json() as { wouldSwitch: number }).wouldSwitch, 0);
+  });
+
+  await t.test("a retired tenant default resolves for settings and new agents", async () => {
+    assert.equal((await call("/_test/pin-default-model", { method: "POST", body: { tenantId, model: HAIKU_35 } })).status, 200);
+    const settings = await camel.settings.get();
+    assert.equal(settings.defaultModel, HAIKU_55);
+    assert.equal(settings.effectiveDefaultModel, HAIKU_55);
+    const created = await call("/v2/agents/inherited", { method: "PUT", body: {} });
+    assert.equal(created.status, 201, await created.clone().text());
+    const run = await call("/v2/agents/inherited/runs", { method: "POST", body: { prompt: "hello", wait: true } });
+    const record = await run.json() as { status: string; text: string };
+    assert.equal(record.status, "completed", JSON.stringify(record));
+    assert.equal(record.text, "replacement reply");
+    assert.deepEqual(upstreamRequests.map((r) => r.model), ["claude-haiku-5-5"]);
   });
 });

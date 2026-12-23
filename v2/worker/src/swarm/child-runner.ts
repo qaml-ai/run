@@ -27,7 +27,7 @@ import { normalizeVmIdleTimeout } from "../lib/vm-idle.ts";
 import { normalizeVmPrewarm } from "../lib/vm-prewarm.ts";
 import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
 import { hasWorkspacePolicy, isRestricted } from "../lib/workspace-access.ts";
-import { concreteModelId } from "../model-ids.ts";
+import { retirementOf, storedModelId } from "../model-ids.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { callTenantRpcOrPending, getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { childEgressSecrets } from "../credentials/native.ts";
@@ -350,8 +350,8 @@ async function resolveOrCreateWorkerAgent(
   };
   const concreteModelFor = async (rawModel: string | undefined | null): Promise<string> =>
     requestsDefaultModel(rawModel)
-      ? concreteModelId(params.cachedDefaultModel ?? (await tenantStub.getMe()).defaultModel, env)
-      : concreteModelId(rawModel ?? undefined, env);
+      ? storedModelId(params.cachedDefaultModel ?? (await tenantStub.getMe()).defaultModel, env)
+      : storedModelId(rawModel ?? undefined, env);
 
   if (normalized.kind === "agent") {
     const entry = await tenantStub.resolveAgent(normalized.agentIdOrKey);
@@ -466,8 +466,8 @@ async function resolveOrCreateWorkerAgent(
     options?.model ?? overrides.model ?? defCfg?.model ?? parentCfg?.model ?? "camelrun/default";
   const followsDefault = requestsDefaultModel(mergedModelRaw);
   const concreteModel = followsDefault
-    ? concreteModelId(params.cachedDefaultModel ?? (await tenantStub.getMe()).defaultModel, env)
-    : mergedModelRaw;
+    ? storedModelId(params.cachedDefaultModel ?? (await tenantStub.getMe()).defaultModel, env)
+    : retirementOf(mergedModelRaw)?.replacement ?? mergedModelRaw;
 
   const mergedInstructions =
     options?.instructions ?? overrides.instructions ?? defCfg?.instructions ?? "";

@@ -18,6 +18,7 @@ import {
   type Definition,
 } from "@/lib/api";
 import { revealFirstInvalid, revealRefusal, revealSoon } from "@/lib/focus";
+import { modelForDraft } from "@/lib/default-model";
 import { Link } from "@/lib/router";
 import { cn, isHttpUrl } from "@/lib/utils";
 import { agentSetup, ownAgents } from "@/pages/definitions";
@@ -65,7 +66,7 @@ function DefinitionSummary({ definition, note }: { definition?: Definition; note
       {/* Unknown until the list loads, or for one that's gone: then only when its edits arrive. */}
       {definition?.config && (
         <p className="text-[13px]/5 break-words">
-          {definition.config.model ? <span className="font-mono text-xs">{definition.config.model}</span> : "Account default"}
+          {definition.config.model ? <span className="font-mono text-xs">{modelForDraft(definition.config.model)}</span> : "Account default"}
           {" · "}
           {toolCount(definition.config.builtins?.length ?? 0)}
         </p>

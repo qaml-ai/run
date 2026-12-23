@@ -191,7 +191,7 @@ import { validAddress } from "./email/validation.ts";
 import { releasePreacquiredSlot, startAgentRun } from "./agent-run-start.ts";
 import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { registerAutomationInternalFetch } from "./compat/openai/automation-workflow.ts";
-import { concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
+import { storedModelId } from "./model-ids.ts";
 import { getSkillStore, type SkillUpsertInput } from "./skills.ts";
 import type { ConsoleAccountInput } from "./tenant/accounts.ts";
 import { inviteErrorPath, isTeamInviteError } from "../../shared/team-invites.ts";
@@ -1174,7 +1174,7 @@ async function getAgentTarget(
     tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
     agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
     idOrKey,
-    defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+    defaultModel: storedModelId(undefined, env),
     operation,
     includeProviderCredentials: false,
   });
@@ -1269,7 +1269,7 @@ export async function upsertKeyedAgent(
     input: withoutGitHubRepos(input),
     // ...but whether one names a stored credential does: using it needs a credential scope.
     ...(githubCredentialRefs ? { githubCredentialRefs: true } : {}),
-    defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+    defaultModel: storedModelId(undefined, env),
     candidateAgentId,
     candidateTokenHash: minted.tokenHash,
     candidateSealedToken,
@@ -1541,9 +1541,9 @@ export async function upsertKeyedAgent(
       repoId: prep.repoId,
       branch: prep.branch,
       model: initResult.config.model,
-      effectiveModel: initResult.config.model === "camelrun/default"
+      effectiveModel: storedModelId(initResult.config.model === "camelrun/default"
         ? prep.effectiveModel
-        : concreteModelId(initResult.config.model, env),
+        : initResult.config.model, env),
       builtinTools: initResult.config.builtinTools ?? null,
       language: initResult.config.language ?? null,
       engine: "pi",
@@ -1655,7 +1655,7 @@ app.patch("/v2/agents/:idOrKey/model", agentRoute("admin", async (c, { auth, stu
   }
   const followsDefault = requestsDefaultModel(body.model);
   const model = followsDefault
-    ? defaultModel ?? (await getTenantStub(c.env, auth.tenantId).getMe()).defaultModel ?? c.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
+    ? storedModelId(defaultModel ?? (await getTenantStub(c.env, auth.tenantId).getMe()).defaultModel, c.env)
     : body.model.trim();
   return c.json(await stub.updateModelIfIdle(
     model,

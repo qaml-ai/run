@@ -392,7 +392,47 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     assert.equal(captured.length, before, "neither calls upstream");
   });
 
-  await t.test("POST /v2/images omits response_format for gpt-image-1, includes it for dall-e-3, and decodes standard base64 cleanly", async () => {
+  await t.test("BYOK media requests refuse retired OpenAI models before sending any audio or prompts", async () => {
+    const start = captured.length;
+    for (const [path, body] of [
+      ["speech", { input: "Hello", model: "gpt-4o-audio-preview" }],
+      ["transcriptions", { audioBase64: BINARY_AUDIO_STD_B64, model: "gpt-audio-mini-2025-10-06" }],
+      ["images", { prompt: "a camel", model: "sora-2-pro" }],
+      ["images", { prompt: "a camel", model: "openai/gpt-5-nano" }],
+    ] as const) {
+      const res = await worker.fetch(`${origin}/v2/${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${withKey.apiKey}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 400, body.model);
+      assert.equal(((await res.json()) as { error: { code: string } }).error.code, "model_retired");
+    }
+    assert.equal(captured.length, start);
+  });
+
+  await t.test("retired OpenAI images never reach the tenant's key for generation or edits", async () => {
+    const start = captured.length;
+    for (const model of [
+      "gpt-image-1", "gpt-image-1-mini", "gpt-image-1.5", "gpt-image-1.5-2025-12-16",
+      "chatgpt-image-latest", "dall-e-2", "dall-e-3", "openai/GPT-IMAGE-1",
+    ]) {
+      for (const images of [undefined, [{ data: PNG_1X1_B64, mediaType: "image/png" }]]) {
+        const res = await worker.fetch(`${origin}/v2/images`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${withKey.apiKey}`, "content-type": "application/json" },
+          body: JSON.stringify({ prompt: "a camel", model, images }),
+        });
+        assert.equal(res.status, 400, model);
+        const { error } = await res.json() as { error: { code: string; message: string } };
+        assert.equal(error.code, "image_model_unsupported");
+        assert.match(error.message, /retired.*gpt-image-2\.5-flare/i);
+      }
+    }
+    assert.equal(captured.length, start);
+  });
+
+  await t.test("POST /v2/images omits response_format for GPT Image, includes it for other models, and decodes standard base64 cleanly", async () => {
     const start = captured.length;
     const res = await worker.fetch(`${origin}/v2/images`, {
       method: "POST",
@@ -402,7 +442,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
       },
       body: JSON.stringify({
         prompt: "a camel at sunrise",
-        model: "gpt-image-1",
+        model: "gpt-image-2.6-flare",
         size: "1024x1024",
         quality: "medium",
         background: "transparent",
@@ -420,7 +460,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     assert.equal(data.url, `/v2/images/${data.id}`);
     assert.equal(data.contentType, "image/png");
     assert.equal(data.sizeBytes, GENERATED_IMAGE_BYTES.byteLength);
-    // gpt-image-1 is served as named on the tenant's key; it has no platform price, so camelRun bills nothing.
+    // This model is served as named on the tenant's key. It has no platform price, so camelRun bills nothing.
     assert.equal(data.costUsd, 0);
 
     // Verify exact decoded bytes stored in R2 (generated images remain public & immutable)
@@ -433,24 +473,25 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
 
     const gptReq = captured[start]!;
     assert.equal(gptReq.path, "/v1/images/generations");
-    assert.equal(gptReq.json?.model, "gpt-image-1");
+    assert.equal(gptReq.json?.model, "gpt-image-2.6-flare");
     assert.equal(gptReq.json?.quality, "medium");
     assert.equal(gptReq.json?.background, "transparent");
     assert.equal("response_format" in (gptReq.json ?? {}), false, "gpt-image-* must omit response_format");
 
-    // dall-e-3 includes response_format: "b64_json"
-    const dalleRes = await worker.fetch(`${origin}/v2/images`, {
+    // A tenant's custom image model still receives response_format.
+    const customRes = await worker.fetch(`${origin}/v2/images`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${withKey.apiKey}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ prompt: "a camel in watercolor", model: "dall-e-3" }),
+      body: JSON.stringify({ prompt: "a camel in watercolor", model: "tenant-image-model" }),
     });
-    assert.equal(dalleRes.status, 200);
-    const dalleReq = captured[start + 1]!;
-    assert.equal(dalleReq.path, "/v1/images/generations");
-    assert.equal(dalleReq.json?.response_format, "b64_json");
+    assert.equal(customRes.status, 200);
+    const customReq = captured[start + 1]!;
+    assert.equal(customReq.path, "/v1/images/generations");
+    assert.equal(customReq.json?.model, "tenant-image-model");
+    assert.equal(customReq.json?.response_format, "b64_json");
 
     // URL fallback when upstream returns { data: [{ url }] }
     nextImageResponse = {
@@ -548,7 +589,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
       },
       body: JSON.stringify({
         prompt: "add sunglasses",
-        model: "gpt-image-1",
+        model: "gpt-image-2.6-flare",
         size: "1024x1024",
         quality: "high",
         background: "opaque",
@@ -562,7 +603,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
 
     const singleReq = captured[start]!;
     assert.equal(singleReq.path, "/v1/images/edits");
-    assert.deepEqual(singleReq.formFields?.model, ["gpt-image-1"]);
+    assert.deepEqual(singleReq.formFields?.model, ["gpt-image-2.6-flare"]);
     assert.deepEqual(singleReq.formFields?.prompt, ["add sunglasses"]);
     assert.deepEqual(singleReq.formFields?.size, ["1024x1024"]);
     assert.deepEqual(singleReq.formFields?.quality, ["high"]);

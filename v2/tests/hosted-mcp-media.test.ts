@@ -346,6 +346,13 @@ describe("Hosted MCP voice calls, media, presets, and stateless utilities", () =
     assert.match(vc1.json.id, /^vc_/);
     assert.ok(vc1.json.connect?.signedUrl);
 
+    const oldVoice = await call("voice_calls_write", {
+      action: "create", agent: voiceAgent.id, provider: "openai", subject: "retired", model: "gpt-4o-realtime-preview", sdp: "v=0\r\n",
+    });
+    assert.equal(oldVoice.isError, true);
+    assert.match(oldVoice.text, /realtime_model/);
+    assert.equal(openaiVoiceCounter, 0);
+
     const vc2 = await call("voice_calls_write", {
       action: "create",
       agent: voiceAgent.id,
@@ -354,6 +361,7 @@ describe("Hosted MCP voice calls, media, presets, and stateless utilities", () =
       sdp: "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=offer\r\n",
     });
     assert.equal(vc2.isError, false, vc2.text);
+    assert.equal(vc2.json.model, "gpt-realtime-2.1");
     assert.ok(vc2.json.connect?.sdpAnswer);
 
     // List with cursor pagination & head key order
@@ -455,6 +463,11 @@ describe("Hosted MCP voice calls, media, presets, and stateless utilities", () =
     const modInline = await call("media_read", { action: "moderate_image", data: PNG_1X1_B64, contentType: "image/png" });
     assert.equal(modInline.isError, false, modInline.text);
     assert.equal(modInline.json.id, "modr_123");
+
+    const retiredImage = await call("media_write", { action: "generate_image", model: "gpt-image-1.5", prompt: "draw a camel" });
+    assert.equal(retiredImage.isError, true);
+    assert.match(retiredImage.text, /image_model_unsupported/);
+    assert.match(retiredImage.text, /gpt-image-2\.5-flare/);
 
     const genImg = await call("media_write", {
       action: "generate_image",

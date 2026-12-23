@@ -7,6 +7,7 @@ import { formatPricePerMillion } from "@/lib/format";
 import { Link } from "@/lib/router";
 import { providerName } from "@/lib/providers";
 import { cn, PIXEL_STYLE } from "@/lib/utils";
+import { isRetiredMediaModel, retiredModelForInput } from "../../../v2/shared/model-retirements";
 
 interface ModelGroup {
   value: string;
@@ -16,7 +17,14 @@ interface ModelGroup {
 /** An id typed or pasted by hand ("openrouter/meta/muse-ember"): the API takes any `provider/model` it can route. */
 function typedModel(id: string): Model {
   const [provider, ...rest] = id.split("/");
-  return { id, provider, modelId: rest.join("/"), input: [], cost: { input: 0, output: 0 }, available: true };
+  // The available-only catalog omits retired ids. Pasting one must not make it selectable as a custom model.
+  const retired = retiredModelForInput(id);
+  const media = isRetiredMediaModel(id);
+  return {
+    id, provider, modelId: rest.join("/"), input: [], cost: null, available: !retired && !media,
+    ...(media && { unavailableReason: "retired" }),
+    ...(retired && { unavailableReason: "model_retired", replacement: retired.replacement, retiredOn: retired.retiredOn }),
+  };
 }
 
 const TYPED = "__typed__";
@@ -236,7 +244,7 @@ function ModelRow({ model, typed }: { model: Model; typed: boolean }) {
         {model.modelId || model.id}
       </span>
       <span className="text-muted-foreground col-start-3 text-xs/4 whitespace-nowrap max-sm:col-start-2">
-        {typed ? "Use this id" : model.available ? price : unavailableLabel(model)}
+        {!model.available ? unavailableLabel(model) : typed ? "Use this id" : price}
       </span>
     </Combobox.Item>
   );

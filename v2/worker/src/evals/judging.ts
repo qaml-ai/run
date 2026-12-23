@@ -5,6 +5,7 @@
  * rebuilt from the stored pending results on every attempt, in a fixed order, so a retry after an eviction or a failed
  * start produces the same items in the same chunks, and verdicts are matched back by key from each item's metadata.
  */
+import { retirementOf } from "../model-ids.ts";
 import { effectiveGraders, JUDGE_INSTRUCTIONS, judgePrompt } from "./graders.ts";
 import { EVAL_JUDGE_CHUNK_ITEMS, type EvalSet, type LlmGrader } from "./types.ts";
 
@@ -57,7 +58,7 @@ export function buildJudgeItems(set: Pick<EvalSet, "defaults" | "cases">, rows: 
       if (!g || g.type !== "llm") continue;
       items.push({
         prompt: judgePrompt(g as LlmGrader, c.input.prompt, row.answer, row.work),
-        target: { config: { model: g.judge.model, builtins: [], instructions: JUDGE_INSTRUCTIONS } },
+        target: { config: { model: retirementOf(g.judge.model)?.replacement ?? g.judge.model, builtins: [], instructions: JUDGE_INSTRUCTIONS } },
         metadata: { variant: row.variant, caseId: row.caseId, trial: row.trial, graderId },
       });
     }

@@ -112,8 +112,9 @@ test("X1-X3: no key is missing_provider_key, never a placeholder image, silent c
 
 test("M1, P5, P6, P7: the requested model or a specific error, priced per token or per minute, never a guess", async () => {
   const { env, settlements } = mediaEnv({ OPENAI_API_KEY: "sk-platform", MEDIA_OPENAI_BASE_URL: "http://127.0.0.1:9/v1" });
-  // M1: gpt-image-1 is served as asked or refused; on platform credits it has no price.
+  // M1: a retired image model or an unpriced one on platform credits is refused, never substituted.
   await assert.rejects(() => media.handleImageGenerateRequest(env, "t", post({ prompt: "a cat", model: "gpt-image-1" })), code("image_model_unsupported"));
+  await assert.rejects(() => media.handleImageGenerateRequest(env, "t", post({ prompt: "a cat", model: "gpt-image-2.6-flare" })), code("image_model_unsupported"));
   // P7 / P6: unknown speech and transcription models have no price.
   assert.equal(media.speechCostUsd("tts-unknown", 1000), null);
   assert.equal(media.speechCostUsd("tts-1", 1_000_000), 15);

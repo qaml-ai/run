@@ -225,7 +225,12 @@ async function v2Command(argv: string[], io: Io): Promise<number> {
       }
       case "models": {
         const models = await api().models.list({ includeUnavailable: flags.all, provider: flags.provider });
-        print(models, () => table(models.map(m => ({ id: m.id, provider: m.provider, available: m.available ? "yes" : m.unavailableReason ?? "no" })), ["id", "provider", "available"]));
+        const columns = ["id", "provider", "available"];
+        if (models.some(m => m.retiredOn || m.replacement)) columns.push("retiredOn", "replacement");
+        print(models, () => table(models.map(m => ({
+          id: m.id, provider: m.provider, available: m.available ? "yes" : m.unavailableReason ?? "no",
+          retiredOn: m.retiredOn ?? "", replacement: m.replacement ?? "",
+        })), columns));
         return 0;
       }
       case "agents": return await agents(args, flags, api, print);

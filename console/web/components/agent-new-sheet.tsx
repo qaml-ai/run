@@ -20,7 +20,7 @@ import {
   api, ApiError, canonicalApiOrigin, useApi, type AgentSummary, type BuiltinSuite, type Definition, type RepoRecord,
 } from "@/lib/api";
 import { Link, navigate } from "@/lib/router";
-import { useAccountDefault } from "@/lib/default-model";
+import { modelForDraft, useAccountDefault } from "@/lib/default-model";
 import { parseSize, sizeSummary, type SizeDraft } from "@/lib/sandbox-size";
 import { DEFAULT_TOOLS } from "@/lib/tools";
 import { cn, sameItems } from "@/lib/utils";
@@ -116,6 +116,7 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
   const conflict = listed ? { name, id: listed.id } : taken?.name === name ? taken : undefined;
 
   const chosen = definition === NONE ? undefined : definitions.data?.definitions.find(def => def.slug === definition);
+  const chosenModel = modelForDraft(chosen?.config.model);
   const sandbox = chosen?.config.sandbox;
   const size = parseSize(sandbox, sizeDraft);
   // Anything typed or picked is an edit.
@@ -151,7 +152,7 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
 
   function startCustomizing() {
     const config = chosen?.config ?? {};
-    setModel(config.model ?? "");
+    setModel(chosenModel);
     setInstructions(config.instructions ?? "");
     setBuiltins(config.builtins ?? DEFAULT_TOOLS);
     setCustomize(true);
@@ -248,7 +249,7 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
                 <p className="text-[13px]/5">{words.uses}</p>
                 {sandbox?.instanceType && <p className="text-muted-foreground text-[13px]/5">{sizeSummary(sandbox.instanceType)}</p>}
                 <p className="text-muted-foreground text-[13px]/5 break-words">
-                  {chosen?.config.model ? <span className="font-mono text-xs">{chosen.config.model}</span> : "Account default"}
+                  {chosenModel ? <span className="font-mono text-xs">{chosenModel}</span> : "Account default"}
                   {" · "}
                   <span className="whitespace-nowrap">{toolCount(chosen?.config.builtins?.length ?? 0)}</span>
                   {" · "}

@@ -20,7 +20,7 @@ vi.mock("@/lib/client/api", async importOriginal => {
     listSteps: async () => ({ steps: [], coverage: { truncated: false } }),
     listRunErrors: async () => [],
     modelCatalog: async () => [
-      { id: "openai/gpt-5", provider: "openai", modelId: "gpt-5", input: [], cost: null, available: true },
+      { id: "openai/gpt-6.2-sol", provider: "openai", modelId: "gpt-6.2-sol", input: [], cost: null, available: true },
     ],
   } };
 });
@@ -216,6 +216,7 @@ describe("Replay sheet", () => {
 
   it("loads the run's turns and starts at the first with no overrides", async () => {
     const turns = Promise.withResolvers<typeof points>();
+    client.getSession.mockResolvedValue({ ...session, model: "openai/gpt-5-mini", builtins: ["files"], lastRun: run });
     client.listReplayPoints.mockReturnValue(turns.promise);
     const sheet = await openSheet();
     expect(client.listReplayPoints).toHaveBeenCalledWith(query, expect.any(AbortSignal));
@@ -224,6 +225,7 @@ describe("Replay sheet", () => {
     expect(start.disabled).toBe(true);
     await act(async () => turns.resolve(points));
     expect(sheet.getByLabelText("Start at").textContent).toBe("Turn 2 · after lookup");
+    expect(sheet.getByLabelText("Model").textContent).toBe("openai/gpt-6.1-terra");
     fireEvent.change(sheet.getByLabelText("Spend limit (USD)"), { target: { value: "0.25" } });
     expect(start.disabled).toBe(false);
     await userEvent.click(start);
@@ -238,7 +240,7 @@ describe("Replay sheet", () => {
     await userEvent.click(await sheet.findByLabelText("Start at"));
     await userEvent.click(await screen.findByRole("option", { name: "Turn 4 · after track" }));
     fireEvent.click(sheet.getByLabelText("Model"));
-    fireEvent.click(await screen.findByRole("option", { name: /gpt-5/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /gpt-6\.2-sol/ }));
     fireEvent.click(sheet.getByLabelText("Replace the recorded instructions"));
     fireEvent.change(sheet.getByLabelText("Instructions"), { target: { value: "Include the tracking number." } });
     fireEvent.change(sheet.getByLabelText("Trials"), { target: { value: "3" } });
@@ -258,7 +260,7 @@ describe("Replay sheet", () => {
     expect(client.startReplay.mock.calls).toStrictEqual([[query, {
       turn: 4, trials: 3, maxSpendUsd: 1.5,
       overrides: {
-        model: "openai/gpt-5", instructions: "Include the tracking number.", builtins: ["files", "bash"],
+        model: "openai/gpt-6.2-sol", instructions: "Include the tracking number.", builtins: ["files", "bash"],
         skills: ["shipping"], tools: [], thinkingLevel: "high",
       },
     }]]);

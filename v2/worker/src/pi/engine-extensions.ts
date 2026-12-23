@@ -19,7 +19,7 @@ import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit"
 import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { arr, bool, num, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import { createCodemodeAttachOutputExtension, createCodemodeAttachmentsExtension, sqlAttachmentStore, sqlNestedCallStore } from "./codemode-attachments.ts";
-import { parsePiModelRef } from "../model-ids.ts";
+import { parsePiModelRef, storedModelId } from "../model-ids.ts";
 import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { assertScreenshotPathExtension } from "../browser.ts";
 import { effectiveBuiltins, webAccess, type WebTool } from "./web/availability.ts";
@@ -65,7 +65,6 @@ import { createCamelRunMemoryExtension } from "./memory-extension.ts";
 import { docsFromEntries } from "./history-index.ts";
 import { MEMORY_FILE_PROMPT_LINE } from "./dream-core.ts";
 import { createProviderRequestExtension, refreshGenerationSpend, type BlockedImagesStore } from "./models.ts";
-import { concreteModelId } from "../model-ids.ts";
 import { scrubProviderError } from "./provider-errors.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 import { resolveDelegateMaxParallel } from "../lib/agent-policy.ts";
@@ -1749,7 +1748,7 @@ export async function resolveDefaultConfig(t: Engine, cfg: AgentConfig, defaultM
     const hint = typeof defaultModel === "string" ? defaultModel.trim() : "";
     requested = hint || (await getTenantStub(t.host.env, cfg.tenantId).getMe()).defaultModel;
   }
-  const model = concreteModelId(requested, t.host.env);
+  const model = storedModelId(requested, t.host.env);
   return model === cfg.model ? cfg : { ...cfg, model };
 }
 

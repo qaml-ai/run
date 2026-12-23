@@ -91,7 +91,7 @@ test("customer health counts a real account's runs, failed tool calls and errors
   assert.deepEqual(toolFail.toolCalls.map((c) => [c.name, c.ok]), [["no_such_tool", false]]);
 
   // An agent on a provider this deployment has no key for: its run fails with an error code.
-  const keyless = await fetcher(`${origin}/v2/agents/keyless`, { method: "PUT", headers, body: JSON.stringify({ model: "openai/gpt-5" }) });
+  const keyless = await fetcher(`${origin}/v2/agents/keyless`, { method: "PUT", headers, body: JSON.stringify({ model: "openai/gpt-6-luna" }) });
   assert.equal(keyless.status, 201, await keyless.clone().text());
   const keylessId = ((await keyless.json()) as { id: string }).id;
   const failedRes = await fetcher(`${origin}/v2/agents/${keylessId}/runs`, { method: "POST", headers, body: JSON.stringify({ prompt: "hi", wait: true }) });
@@ -126,7 +126,7 @@ test("customer health counts a real account's runs, failed tool calls and errors
   assert.deepEqual(h!.agents, { listed: 2, with_runs: 2, read: 2, ever_succeeded: 1, truncated: false }, "the keyless agent never succeeded");
   // Runs per model: the mock agent's two and the keyless agent's failed one.
   assert.equal(h!.models.reduce((n, m) => n + m.runs, 0), 3);
-  const keylessModel = h!.models.find((m) => m.model.includes("gpt-5"));
+  const keylessModel = h!.models.find((m) => m.model.includes("gpt-6-luna"));
   assert.deepEqual(keylessModel && { runs: keylessModel.runs, failed: keylessModel.failed }, { runs: 1, failed: 1 }, JSON.stringify(h!.models));
   assert.equal(h!.models.filter((m) => m.failed > 0).length, 1);
   // The runs used the account's own API key (named "default"), not the console's session key.

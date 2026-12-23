@@ -173,14 +173,14 @@ test("POST /v2/runs/text and /v2/runs support optional images and model with str
     const chatRes = await postText({
       input: "Check chat",
       timeoutMs: 5000,
-      model: "openrouter/google/gemini-2.5-flash",
+      model: "openrouter/google/gemini-3.5-flash-lite",
       images: [{ mediaType: "image/png", data: PNG_1X1 }],
     });
     assert.equal(chatRes.status, 200, await chatRes.clone().text());
     assert.equal(((await chatRes.json()) as { text: string }).text, "chat-saw-image");
     const chatReq = captured[start + 1]!;
     assert.equal(chatReq.path, "/openrouter/v1/chat/completions");
-    assert.equal(chatReq.body.model, "google/gemini-2.5-flash");
+    assert.equal(chatReq.body.model, "google/gemini-3.5-flash-lite");
     assert.deepEqual(chatReq.body.messages, [
       {
         role: "user",
