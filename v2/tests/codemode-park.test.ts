@@ -449,9 +449,10 @@ test("codemode parks at $0 on nested ask_human, leaves CodemodeRunDoc.result uns
 
   const code = `
     const before = await tools.steps.step("before");
-    const ans = await tools.ask_human({ question: "Proceed?" });
+    const id = crypto.randomUUID() + "/" + crypto.getRandomValues(new Uint8Array(8)).toHex();
+    const ans = await tools.ask_human({ question: "Proceed? " + id });
     const after = await tools.step({ id: "after:" + ans.answer });
-    return { before, ans, after };
+    return { before, ans, after, id };
   `;
   const sub1 = await root1.submit(
     { type: "input", content: `[CALL:codemode ${JSON.stringify({ code })}] done` },
@@ -474,6 +475,8 @@ test("codemode parks at $0 on nested ask_human, leaves CodemodeRunDoc.result uns
   assert.equal(askEvent.toolName, "ask_human");
   assert.equal(askEvent.kind, "question");
   assert.match(askEvent.toolCallId, /\/c2$/);
+  const question = (askEvent.prompt as { question: string }).question;
+  assert.match(question, /^Proceed\? [a-f0-9-]{36}\/[a-f0-9]{16}$/);
 
   const codemodeTask = await findCodemodeTask(harness1);
   assert.ok(codemodeTask, "expected waiting codemode task");
@@ -530,6 +533,7 @@ test("codemode parks at $0 on nested ask_human, leaves CodemodeRunDoc.result uns
   const toolOut = lastToolResultText(view.messages);
   assert.equal(toolOut.isError, false);
   assert.match(toolOut.text, /ship-it/);
+  assert.ok(toolOut.text.includes(question.slice("Proceed? ".length)), "replay must regenerate the original ID");
   assert.match(lastAssistantText(view.messages), /ship-it/);
 });
 

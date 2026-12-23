@@ -1022,6 +1022,31 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     await assert.rejects(camel.repos.read(repo.repoId, { path: "NOTES.md" }), { status: 404, code: "not_found" });
   });
 
+  it("provides fresh Web Crypto randomness per codemode call through the sandbox DO", async () => {
+    const agent = await putAgent("codemode-crypto", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"],
+    });
+    const before = modelBodies.length;
+    const code = `
+      const bytes = new Uint8Array(32)
+      if (self.crypto.getRandomValues(bytes) !== bytes) throw Error("unexpected view")
+      return crypto.randomUUID() + "/" + bytes.toHex()
+    `;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code } }],
+      [{ type: "tool_use", name: "codemode", input: { code } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Generate two test IDs")).status, "completed");
+    const ids = [1, 2].map(i => {
+      const message = JSON.stringify(modelBodies[before + i]!.messages?.at(-1));
+      const match = message.match(/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\/[a-f0-9]{64}/);
+      assert.ok(match, "expected a v4 UUID and 32 random bytes");
+      return match[0];
+    });
+    assert.notEqual(ids[0], ids[1]);
+  });
+
   it("formats zoned times and returns grep fallback warnings to scripts through the Worker", async () => {
     const agent = await putAgent("codemode-compat", {
       model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "files"],

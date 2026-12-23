@@ -406,6 +406,10 @@ before a truthiness check or optional call can run.
 
 Scripts can build URLs with `URL` (use ASCII or punycode hosts), encode forms with `URLSearchParams`, convert
 UTF-8 with `TextEncoder` and `TextDecoder`, and copy data with `structuredClone` (without transfers).
+Use `crypto.randomUUID()` for a version 4 UUID or `crypto.getRandomValues(new Uint8Array(32))` for
+random bytes. Both are synchronous. `getRandomValues` fills and returns the same integer typed array,
+up to 65,536 bytes per call. Each script gets fresh randomness. Replaying a parked script reproduces
+its values so that tool arguments stay the same. `self` aliases `globalThis`. `crypto.subtle` is unavailable.
 QuickJS has no `Intl`. For IANA time zones with daylight saving, use
 `await formatDateTime(new Date(), "en-GB", {timeZone: "Europe/Madrid", timeStyle: "short"})`.
 

@@ -8,6 +8,7 @@
  * `camelrun-v2-codemode-sandbox` Worker.
  */
 import { Buffer } from "node:buffer";
+import { newCryptoSeed } from "../../../codemode-sandbox/src/crypto.ts";
 import { guestFetch, scriptPrefix, scriptWithBytes, VM_HEAP } from "../../../codemode-sandbox/src/guest.ts";
 import { webInstructions } from "./web/codemode.ts";
 import { DECIDE_DOC } from "../decision-docs.ts";
@@ -183,6 +184,7 @@ export function createCamelRunCodemodeExtension(
           description: tool.description +
             "\nStore at most 262,144 characters of JSON per value, store only extracted data. Changes commit only if the script succeeds." +
             " Escape backticks in template literals and avoid shadowing globals like text()." +
+            " Use crypto.randomUUID() or crypto.getRandomValues(integerArray). No crypto.subtle." +
             " No Node, raw network or timers. See enabled fetch and file helpers in the system prompt. " + DATE_HINT,
           execute: (args, api, context) =>
             executeParkableCodemode(args as CodemodeToolInput, api, context, {
@@ -569,6 +571,7 @@ async function executeParkableCodemode(
   // Pi snapshots the tools on first execution but omits their discovery
   // namespaces. Keep the same grouping across restarts and approval parks.
   let namespaces: Map<string, string> | undefined;
+  let cryptoSeed: number[] | null = null;
   const directMcp: string[] = [];
   const schemas = new Map<string, unknown>();
   const replayKeys = new Map<number, string | undefined>();
@@ -584,7 +587,7 @@ async function executeParkableCodemode(
       }
       if (directMcp.length && !groups.has("mcp")) groups.set("mcp", []);
       files = names.has("__part");
-      const script = scriptWithBytes(code, names.has("__get"), files, [...groups], directMcp);
+      const script = scriptWithBytes(code, names.has("__get"), files, [...groups], directMcp, cryptoSeed);
       const innerRun = opts.sandbox.start(script, {
         ...runOptions,
         onCall(call) {
@@ -633,7 +636,10 @@ async function executeParkableCodemode(
       const agent = await api.agent(ctx);
       if (!namespaces) {
         const declared = namespacesOf(agent.extensions);
-        const pairs: [string, string | null][] = [];
+        // V2-L89. Persist the random key in the same task snapshot (no extra
+        // memo writes, V2-L78). A null key cannot name a tool. Older parked
+        // scripts have no such entry and keep their original globals on replay.
+        const pairs: ([string, string | null] | [null, number[]])[] = [[null, newCryptoSeed()]];
         for (const { name, parameters } of agent.callable) {
           schemas.set(name, parameters);
           const namespace = declared.get(name)?.name;
@@ -659,7 +665,8 @@ async function executeParkableCodemode(
         }
         namespaces = new Map();
         for (const [name, namespace] of await api.memo("codemode.namespaces", pairs, ctx)) {
-          if (namespace === null) directMcp.push(name);
+          if (name === null) cryptoSeed = namespace;
+          else if (namespace === null) directMcp.push(name);
           else namespaces.set(name, namespace);
         }
       }

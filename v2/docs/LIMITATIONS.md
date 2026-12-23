@@ -95,3 +95,4 @@ ledger remains in `docs/design/camel-fs-v0-limitations.md`.
 | V2-L86 | 2026-12-21 | A custom web_fetch or another repeated name in camelrun-custom-and-web stopped Pi before the first model call. | Register the first custom declaration once and omit same-name built-ins. |
 | V2-L87 | 2026-12-21 | OTLP export assigned IDs only after settlement. Runs could not continue a caller trace and the CLI could not manage export. | Persist trace context at run creation and expose the exporter in the CLI. |
 | V2-L88 | 2026-12-23 | `apply_patch` rejected repeated paths and checked later edits against the original file even after a move. | Verify operations in order against staged files and submit the final changes in one guarded camelFS write. |
+| V2-L89 | 2026-12-23 | Agent codemode scripts lacked crypto.randomUUID and crypto.getRandomValues. Pi's deterministic VM uses a 32-bit seed. | Give each script its own secure random stream and reproduce it on replay. |
