@@ -14,6 +14,7 @@ import {
   v2ModelCatalog,
 } from "../worker/src/model-catalog-data.ts";
 import { assertModelNotRetired, modelUnavailableReason, retirementOf } from "../worker/src/model-availability.ts";
+import { aliasTargetRetirement, storedModelId } from "../worker/src/model-ids.ts";
 import { camelModelFor, normalizeModel } from "../worker/src/compat/anthropic/mapping.ts";
 import { requireModel } from "../worker/src/compat/openai/mapping.ts";
 import { mapV1Model } from "../worker/src/v1-migration-plan.ts";
@@ -36,6 +37,7 @@ const RETIRED_CATALOG_IDS = [
   "gemini/gemini-2.5-computer-use-preview-10-2025", "gemini/gemini-3.1-flash-lite-preview",
   "gemini/gemini-4-argon", "gemini/gemini-2.5-flash", "gemini/gemini-2.5-pro",
   "azure/o1", "azure/o1-pro", "azure/o3", "azure/o3-pro", "azure/o3-mini", "azure/o4-mini",
+  "azure/gpt-4", "azure/gpt-4-turbo", "azure/gpt-5-chat-latest",
   "openrouter/openai/gpt-5-pro", "openrouter/openai/o3", "openrouter/openai/o3-pro",
   "openrouter/openai/gpt-3.5-turbo-0613", "openrouter/openai/gpt-3.5-turbo-16k",
   "openrouter/google/gemini-2.5-flash", "openrouter/google/gemini-2.5-pro", "openrouter/x-ai/grok-build-0.1",
@@ -100,6 +102,17 @@ test("retired models are listed unavailable (model_retired) whatever keys the te
   const listedRetired = v2ModelCatalog().filter((m) => modelUnavailableReason(m, PLATFORM_ENV, new Set(), null) === "model_retired").map((m) => m.id).sort();
   assert.deepEqual(listedRetired, [...RETIRED_CATALOG_IDS].sort());
   assert.equal(modelUnavailableReason(lookupCatalogModel(HAIKU_55)!, PLATFORM_ENV, new Set(), null), undefined);
+});
+
+test("historical Azure GPT-4 and GPT-5 Chat rows cannot bypass the picker via saved or explicit IDs", () => {
+  for (const id of ["azure/gpt-4", "azure/gpt-4-turbo", "azure/gpt-5-chat-latest"]) {
+    assert.equal(modelPriceStatus(id), "priced");
+    assert.equal(storedModelId(id), "azure/gpt-5.6-sol");
+    assert.throws(() => assertModelNotRetired(id), (e) => isModelRetired(e, "azure/gpt-5.6-sol"));
+  }
+  assert.equal(aliasTargetRetirement("azure", "gpt-4"), undefined, "deployment names are chosen by the tenant");
+  assert.equal(storedModelId("azure/gpt-5.2-chat"), "azure/gpt-5.6-sol");
+  assert.equal(storedModelId("azure/gpt-4.1-nano"), "azure/gpt-4.1-nano", "Azure has a different schedule");
 });
 
 test("historical usage on a retired model keeps its price", () => {

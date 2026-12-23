@@ -17,6 +17,7 @@ const openai = provider("openai", "OpenAI");
 const anthropic = provider("anthropic", "Anthropic");
 const google = provider("gemini", "Google");
 const azure = provider("azure", "Azure");
+const azureArchive = provider("azure", "camelRun");
 const router = provider("openrouter", "OpenRouter");
 const xai = provider("xai", "xAI");
 const deepseek = provider("deepseek", "DeepSeek");
@@ -86,6 +87,12 @@ export const PROVIDER_RETIRED_MODELS: readonly ModelRetirement[] = [
   ...azure("2026-11-19", "gpt-5.6-sol", "Azure o-series", "o1", "o1-pro", "o3", "o3-pro", "o3-deep-research",
     "o1-2024-12-17", "o1-pro-2025-03-19", "o3-2025-04-16", "o3-pro-2025-06-10", "o3-deep-research-2025-06-26"),
   ...azure("2026-11-19", "gpt-5.6-terra", "Azure o-series mini", "o3-mini", "o4-mini", "o3-mini-2025-01-31", "o4-mini-2025-04-16"),
+  // https://learn.microsoft.com/azure/foundry/openai/concepts/retired-models
+  ...azure("2026-06-29", "gpt-5.6-sol", "Azure GPT-5 Chat", "gpt-5-chat", "gpt-5.1-chat", "gpt-5.2-chat", "gpt-5.3-chat"),
+  ...azure("2025-06-06", "gpt-5.6-sol", "Azure GPT-4", "gpt-4-0314", "gpt-4-0613", "gpt-4-32k-0314", "gpt-4-32k-0613"),
+  // These are camelRun catalog names. Use the date camelRun marked them billing-only (097a596d7).
+  // A tenant's Azure deployment name can still be any string, including one of these names.
+  ...azureArchive("2026-12-01", "gpt-5.6-sol", "Legacy Azure GPT", "gpt-4", "gpt-4-turbo", "gpt-5-chat-latest"),
   // https://docs.grok.com/developers/migration/may-15-retirement and /developers/release-notes
   ...xai("2026-05-15", "grok-4.3", "Grok", "grok-4-1-fast-reasoning", "grok-4-1-fast-non-reasoning", "grok-4-fast-reasoning", "grok-4-fast-non-reasoning", "grok-4-0709", "grok-code-fast-1", "grok-3"),
   ...xai("2026-11-19", "grok-4.7", "Grok Build", "grok-build-0.1"),
