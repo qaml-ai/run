@@ -94,21 +94,97 @@ test("a later mismatch leaves earlier files and chunks untouched and names the u
   assert.deepEqual(files, { a: "old\n", b: "start\nend\n" });
 });
 
-test("V4A overwrites destinations, rejects duplicate sources and requires existing files for delete and update", async () => {
+test("successive updates read the previous result, including empty files, through resolved aliases", async () => {
+  const reads: string[] = [];
+  const { changes, summary } = await planPatch(wrap(`*** Update File: ./a
+-old
++middle
+*** Update File: a
+-middle
+*** Update File: a
++final`), resolve, async path => {
+    reads.push(path);
+    return "old\n";
+  });
+  assert.deepEqual(reads, ["a"]);
+  assert.deepEqual(Object.fromEntries(changes), { a: "final\n" });
+  assert.equal(summary, "Success. Updated the following files:\nM ./a\nM a\nM a\n");
+});
+
+test("add, update, move and delete stage only the final changes", async () => {
+  const { changes } = await plan(`*** Add File: new
++one
+*** Update File: ./new
+-one
++two
+*** Update File: new
+*** Move to: temp
+-two
++three
+*** Update File: temp
+*** Move to: final
+-three
++four
+*** Update File: final
+-four
++five
+*** Delete File: replace
+*** Add File: ./replace
++new
+*** Add File: scratch
++temporary
+*** Delete File: scratch`, { replace: "old\n" });
+  assert.deepEqual(Object.fromEntries(changes), { final: "five\n", replace: "new\n" });
+});
+
+test("moving through an existing path deletes it and moving back to the source restores it", async () => {
+  const { changes } = await plan(`*** Update File: a
+*** Move to: b
+-a
++c
+*** Update File: b
+*** Move to: a
+-c
++d
+*** Update File: a
+*** Move to: ./a
+-d
++e`, { a: "a\n", b: "b\n" });
+  assert.deepEqual(Object.fromEntries(changes), { a: "e\n", b: null });
+});
+
+test("invalid sequences fail against the staged state", async () => {
+  const files = { a: "old\n" };
+  const move = "*** Update File: a\n*** Move to: b\n-old\n+new";
+  for (const [body, message] of [
+    ["*** Add File: b\n+one\n*** Add File: ./b\n+two", /already exists/],
+    ["*** Update File: a\n-old\n+new\n*** Add File: a\n+two", /already exists/],
+    [move + "\n*** Add File: b\n+two", /already exists/],
+    [move + "\n*** Update File: a\n-old\n+two", /Failed to read file to update a/],
+    ["*** Delete File: a\n*** Delete File: ./a", /Failed to read a/],
+    ["*** Update File: a\n-old\n+new\n*** Update File: ./a\n-old\n+two", /Failed to find expected lines in a:\nold/],
+  ] as const) {
+    await assert.rejects(plan(body, files), message);
+    assert.deepEqual(files, { a: "old\n" });
+  }
+});
+
+test("V4A overwrites move destinations and requires existing files for delete and update", async () => {
   const files = { a: "", b: "b" };
-  assert.equal((await plan("*** Add File: a\n+new", files)).changes.get("a"), "new\n");
+  await assert.rejects(plan("*** Add File: a\n+new", files), /a already exists/);
   assert.equal((await plan("*** Update File: b\n*** Move to: a\n b", files)).changes.get("a"), "b\n");
-  await assert.rejects(plan("*** Delete File: a\n*** Update File: ./a\n+x", files), /multiple operations target a/);
+  await assert.rejects(plan("*** Delete File: a\n*** Update File: ./a\n+x", files), /Failed to read file to update a: No such file or directory/);
   await assert.rejects(plan("*** Update File: b\n*** Move to: ./b", files), /Update file hunk for path 'b' is empty/);
   await assert.rejects(plan("*** Delete File: missing", files), /Failed to read missing: No such file or directory/);
   await assert.rejects(plan("*** Update File: missing\n+x", files), /Failed to read file to update missing: No such file or directory/);
 });
 
-test("Codex verifies every original source before applying an update to a move destination", async () => {
+test("a move replaces the destination for all subsequent verification", async () => {
   const files = { a: "a\n", b: "b\n" };
   const move = "*** Update File: a\n*** Move to: b\n-a\n+c\n*** Update File: b";
   const update = move + "\n-b\n+d";
-  await assert.rejects(plan(update + "\n*** Delete File: missing", files), /Failed to read missing/);
+  await assert.rejects(plan(update + "\n*** Delete File: missing", files), /Failed to find expected lines in b:\nb/);
+  await assert.rejects(plan(move + "\n-c\n+d\n*** Delete File: missing", files), /Failed to read missing/);
   await assert.rejects(plan(update, files), /Failed to find expected lines in b:\nb/);
   assert.deepEqual(Object.fromEntries((await plan(move + "\n+tail", files)).changes), { a: null, b: "c\ntail\n" });
 });

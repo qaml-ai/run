@@ -5,4 +5,6 @@ They send V4A patches directly. A failed match leaves every file unchanged. Exis
 rules for `write`, `edit` and `delete_file` also cover patches. Other models keep using `edit`.
 Invalid patch paths now show valid relative and absolute examples. For scratch files under `/tmp`, the error suggests `write` or bash.
 Codemode accepts both `tools.apply_patch(patch)` and `tools.apply_patch({ patch })`.
-If a patch targets the same file twice, the error suggests one update or separate patches.
+Repeated operations on a file now see the results of earlier operations in the same patch.
+`Add File` now rejects an existing file. Use `Update File` or delete the file before adding it again.
+Moves can still overwrite a destination.

@@ -35,6 +35,7 @@ const errors: Record<string, string> = {
   "007": `Failed to read missing.txt: ${missing}`,
   "008": "invalid hunk at line 2, Update file hunk for path 'foo.txt' is empty",
   "009": `Failed to read file to update missing.txt: ${missing}`,
+  "011": "Cannot add file: duplicate.txt already exists. Use *** Update File instead.",
   "012": `Failed to read dir: ${missing}`, // The file map has dir/foo.txt but no file at dir.
   "013": "invalid hunk at line 2, '*** Frobnicate File: foo' is not a valid hunk header. Valid hunk headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'",
   "015": `Failed to read file to update missing.txt: ${missing}`,
@@ -45,7 +46,6 @@ const summaries: Record<string, string> = {
   "003": "M multi.txt",
   "004": "M renamed/dir/name.txt",
   "010": "M renamed/dir/name.txt",
-  "011": "A duplicate.txt",
   "014": "M no_newline.txt",
   "016": "M input.txt",
   "017": "M foo.txt",
@@ -69,8 +69,15 @@ for (const { name, input, patch, expected } of scenarios) {
     } else {
       assert.equal(await apply(files, patch), summary(summaries[name] ?? summaries[id]));
     }
-    // 015 captures a partial write by the CLI. A failed camelFS patch has no commit.
-    if (id === "015") {
+    if (id === "011") {
+      // Codex overwrites on Add. camelRun requires an explicit deletion first.
+      assert.deepEqual(expected, { "duplicate.txt": "new content\n" });
+      assert.deepEqual(files, input);
+      const replace = patch.replace("*** Add File:", "*** Delete File: duplicate.txt\n*** Add File:");
+      assert.equal(await apply(files, replace), summary("A duplicate.txt\nD duplicate.txt"));
+      assert.deepEqual(files, expected);
+    } else if (id === "015") {
+      // 015 captures a partial write by the CLI. A failed camelFS patch has no commit.
       assert.deepEqual(expected, { "created.txt": "hello\n" });
       assert.deepEqual(files, input);
     } else {
@@ -170,17 +177,24 @@ test("Codex add, delete, move and CLI add then update", async () => {
   }
 });
 
-// src/invocation.rs: the host provides the effective directory and file resolver.
-test("Codex verifies the effective source path and rejects repeated operations on it", async () => {
+// Unlike src/invocation.rs, camelRun stages repeated operations at the resolved path.
+test("relative and absolute names see the same staged file", async () => {
   const files = { "/workspace/source.txt": "session directory content\n" };
   const resolve = (path: string) => path.startsWith("/") ? path : `/workspace/${path}`;
   const body = "*** Update File: source.txt\n@@\n-session directory content\n+updated session directory content";
-  const message = "invalid patch: multiple operations target /workspace/source.txt\n" +
-    "Use a single '*** Update File: <path>' for that path, or split the operations into separate patches.";
-  await assert.rejects(apply(files, wrap(`${body}\n*** Delete File: /workspace/source.txt`), resolve), { message });
-  await assert.rejects(apply(files, wrap("*** Delete File: source.txt\n*** Add File: source.txt\n+new"), resolve), { message });
   assert.equal(await apply(files, wrap(body), resolve), summary("M source.txt"));
   assert.equal(files["/workspace/source.txt"], "updated session directory content\n");
+  assert.equal(await apply(files, wrap("*** Delete File: source.txt\n*** Add File: source.txt\n+new"), resolve),
+    summary("A source.txt\nD source.txt"));
+  assert.deepEqual(files, { "/workspace/source.txt": "new\n" });
+  const edit = "*** Update File: source.txt\n@@\n-new\n+updated";
+  await assert.rejects(apply(files, wrap(`${edit}\n*** Add File: /workspace/source.txt\n+bad`), resolve), {
+    message: "Cannot add file: /workspace/source.txt already exists. Use *** Update File instead.",
+  });
+  assert.deepEqual(files, { "/workspace/source.txt": "new\n" });
+  assert.equal(await apply(files, wrap(`${edit}\n*** Delete File: /workspace/source.txt`), resolve),
+    summary("M source.txt\nD /workspace/source.txt"));
+  assert.deepEqual(files, {});
 });
 
 test("Codex resolves both sides of a move in the effective directory", async () => {
@@ -211,15 +225,22 @@ test("Codex checks the leaf and ancestor of every patch path, including move des
   }
 });
 
-test("Codex verifies adds and moves without requiring a readable destination", async () => {
+test("adds and moves check metadata without requiring a readable destination", async () => {
+  await assert.rejects(planPatch(wrap("*** Add File: binary.dat\n+text"), identity,
+    async () => assert.fail("read binary destination"), identity, async () => "file"),
+    { message: "Cannot add file: binary.dat already exists. Use *** Update File instead." });
   for (const body of [
     "*** Add File: binary.dat\n+text",
     "*** Update File: source.txt\n*** Move to: binary.dat\n@@\n-before\n+after",
   ]) {
+    const adding = body.startsWith("*** Add");
     const { changes } = await planPatch(wrap(body), identity, async path => {
       if (path === "binary.dat") throw new Error("unreadable destination");
       return "before\n";
+    }, identity, async path => {
+      assert.equal(path, "binary.dat");
+      return adding ? undefined : "file";
     });
-    assert.equal(changes.get("binary.dat"), body.startsWith("*** Add") ? "text\n" : "after\n");
+    assert.equal(changes.get("binary.dat"), adding ? "text\n" : "after\n");
   }
 });

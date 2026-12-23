@@ -99,16 +99,46 @@ function update(path: string, original: string, chunks: Chunk[]): string {
 /** The core handler only prefixes errors from the verification pass. */
 export class PatchApplyError extends Error {}
 
-/** Verify against the original snapshot as Codex core does, then apply in source order in memory. */
+/** V2-L88: verify in patch order. Only untouched paths consult the pinned snapshot. */
 export async function planPatch(
   patch: string | Hunk[],
   resolvePath: (path: string) => string,
   read: (path: string, kind: "delete" | "update") => Promise<string | undefined>,
   display: (path: string) => string = path => path,
+  stat: (path: string) => Promise<"file" | "dir" | undefined> =
+    async path => (await read(path, "update")) === undefined ? undefined : "file",
 ) {
   const hunks = typeof patch === "string" ? parsePatch(patch) : patch;
   if (!hunks.length) throw new PatchApplyError("No files were modified.");
-  const verified = new Map<string, { hunk: Hunk; destination: string; content: string | null }>();
+  // null is a deletion, distinct from both an untouched path and an empty file.
+  const changes = new Map<string, string | null>();
+  const initiallyMissing = new Set<string>();
+  const recreated = new Set<string>();
+  const directories = new Set<string>();
+  const typeAt = (path: string) => {
+    if (directories.has(path)) return "dir";
+    const staged = changes.get(path);
+    if (staged === undefined) return stat(path);
+    return staged === null ? undefined : "file";
+  };
+  const checkDestination = async (path: string, adding: boolean) => {
+    const type = await typeAt(path);
+    if (type === "dir") throw new PatchApplyError(`Failed to write file ${display(path)}`);
+    if (type === "file") {
+      if (adding) throw new Error(`Cannot add file: ${display(path)} already exists. Use *** Update File instead.`);
+      return;
+    }
+    if (changes.has(path)) recreated.add(path);
+    else initiallyMissing.add(path);
+    // Check even temporary destinations. They may disappear before camelFS checks the final tree.
+    for (let i = path.lastIndexOf("/"); i > 0; i = path.lastIndexOf("/", i - 1)) {
+      const parent = path.slice(0, i);
+      const kind = await typeAt(parent);
+      if (kind === "file") throw new Error(`Not a directory: ${display(parent)}`);
+      directories.add(parent);
+      if (kind === "dir") break;
+    }
+  };
   const added: string[] = [];
   const modified: string[] = [];
   const deleted: string[] = [];
@@ -116,42 +146,33 @@ export async function planPatch(
     const path = resolvePath(hunk.path);
     const destination = hunk.moveTo ? resolvePath(hunk.moveTo) : path;
     const name = display(path);
-    if (verified.has(path)) {
-      throw new Error(`invalid patch: multiple operations target ${name}\n` +
-        "Use a single '*** Update File: <path>' for that path, or split the operations into separate patches.");
-    }
     if (hunk.kind === "add") {
-      verified.set(path, { hunk, destination, content: hunk.content });
+      await checkDestination(path, true);
+      changes.set(path, hunk.content);
       added.push(`A ${hunk.path}`);
       continue;
     }
-    const original = await read(path, hunk.kind);
-    if (original === undefined) {
+    const staged = changes.get(path);
+    const original = staged === undefined ? await read(path, hunk.kind) : staged;
+    if (original == null) {
       const prefix = hunk.kind === "delete" ? "Failed to read" : "Failed to read file to update";
       throw new Error(`${prefix} ${name}: No such file or directory (os error 2)`);
     }
     if (hunk.kind === "delete") {
-      verified.set(path, { hunk, destination, content: null });
+      changes.set(path, null);
       deleted.push(`D ${hunk.path}`);
     } else {
-      verified.set(path, { hunk, destination, content: update(name, original, hunk.chunks) });
+      const content = update(name, original, hunk.chunks);
+      if (destination !== path) {
+        await checkDestination(destination, false);
+        changes.set(path, null);
+      }
+      changes.set(destination, content);
       modified.push(`M ${hunk.moveTo ?? hunk.path}`);
     }
   }
-  const changes = new Map<string, string | null>();
-  for (const [path, { hunk, destination, content }] of verified) {
-    // When an earlier move overwrote this source, lib.rs applies the update to
-    // that new text, but only after every original passed verification.
-    const staged = changes.get(path);
-    if (staged != null && hunk.kind === "update") {
-      try {
-        changes.set(destination, update(display(path), staged, hunk.chunks));
-      } catch (error) {
-        throw new PatchApplyError(error instanceof Error ? error.message : String(error));
-      }
-    } else changes.set(destination, content);
-    if (hunk.moveTo) changes.set(path, null);
-  }
+  // Never send a delete to the live workspace for a file that existed only in memory.
+  for (const path of initiallyMissing) if (changes.get(path) === null) changes.delete(path);
   const summary = ["Success. Updated the following files:", ...added, ...modified, ...deleted, ""].join("\n");
-  return { changes, summary };
+  return { changes, recreated, summary };
 }
