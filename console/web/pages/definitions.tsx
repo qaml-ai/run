@@ -10,6 +10,7 @@ import { Advanced } from "@/components/advanced";
 import { ErrorAlert } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
 import { ModelCombobox } from "@/components/model-combobox";
+import { SandboxSize } from "@/components/sandbox-size";
 import { useSheetGuard } from "@/components/sheet-guard";
 import { ToolPicker } from "@/components/tool-picker";
 import { CredentialFields, McpCredential } from "@/components/credential-fields";
@@ -19,6 +20,7 @@ import {
 } from "@/lib/api";
 import { revealSoon } from "@/lib/focus";
 import { useAccountDefault } from "@/lib/default-model";
+import { parseSize, type SizeDraft } from "@/lib/sandbox-size";
 import { DEFAULT_TOOLS } from "@/lib/tools";
 import { cn, isHttpUrl, sameItems } from "@/lib/utils";
 
@@ -153,8 +155,11 @@ export async function agentSetup(agentId: string): Promise<{ key: string; config
   for (const [field, label] of POLICY_FIELDS) {
     const value = agent[field];
     if (value === undefined || value === null) continue;
-    if (masked(value)) skipped.push(label);
-    else (config as Record<string, unknown>)[field] = value;
+    if (masked(value)) {
+      skipped.push(label);
+      // A masked environment should never move a copied session to a different size.
+      if (field === "sandbox" && agent.sandbox?.instanceType) config.sandbox = { instanceType: agent.sandbox.instanceType };
+    } else (config as Record<string, unknown>)[field] = value;
   }
   return { key: agent.key, config, skipped };
 }
@@ -215,6 +220,9 @@ export function DefinitionSheet({
   // A new definition started from an agent: the agent's whole setup, so fields this form doesn't show come along.
   const [fromAgent, setFromAgent] = useState("");
   const [base, setBase] = useState<DefinitionConfig>();
+  const [sizeDraft, setSizeDraft] = useState<SizeDraft>();
+  const sandbox = (base ?? cfg).sandbox;
+  const size = parseSize(sandbox, sizeDraft);
   const [copying, setCopying] = useState(false);
   const [skipped, setSkipped] = useState<string[]>([]);
   const startable = mode === "new" ? ownAgents(agents) : [];
@@ -229,7 +237,7 @@ export function DefinitionSheet({
   const invalid = spendInvalid || serversInvalid;
 
   // Anything typed or picked is an edit: every way out but Save asks before dropping it.
-  const edited = !!fromAgent || serversTouched || credentials !== undefined || model !== (cfg.model ?? "") || instructions.trim() !== (cfg.instructions ?? "").trim()
+  const edited = !!fromAgent || !!size.edit || size.invalid || serversTouched || credentials !== undefined || model !== (cfg.model ?? "") || instructions.trim() !== (cfg.instructions ?? "").trim()
     || !sameItems(builtins, startTools) || !sameAmount(spend, startSpend) || keySet.trim() !== (cfg.keyScope ?? "");
   const dirty = name !== startSlug || edited;
   const guard = useSheetGuard(
@@ -271,6 +279,7 @@ export function DefinitionSheet({
   }
 
   function fill(config: DefinitionConfig) {
+    setSizeDraft(undefined);
     setModel(config.model ?? "");
     setInstructions(config.instructions ?? "");
     setBuiltins(config.builtins ?? []);
@@ -289,7 +298,7 @@ export function DefinitionSheet({
   async function save(event: FormEvent) {
     event.preventDefault();
     setChecked(true);
-    if (!name || conflict) return;
+    if (!name || conflict || size.invalid) return;
     if (invalid) {
       openAdvanced(true);
       return;
@@ -320,6 +329,12 @@ export function DefinitionSheet({
         for (const field of EDITED_FIELDS) if (field !== "mcpServers" || serversTouched) delete preserved[field];
         if ("model" in body) delete preserved.modelNeedsChoosing;
         config = { ...preserved, ...body };
+      }
+      if (size.edit) {
+        if (size.edit.idleTimeoutSeconds === null && sandbox?.idleTimeoutSeconds !== fresh?.sandbox?.idleTimeoutSeconds) {
+          throw new Error("The saved idle timeout changed. Reload the page before resetting it.");
+        }
+        config.sandbox = { ...fresh?.sandbox, ...size.edit };
       }
       if (mode !== "edit") {
         try {
@@ -445,6 +460,7 @@ export function DefinitionSheet({
                 </p>
               )}
             </div>
+            <SandboxSize saved={sandbox} draft={sizeDraft} onChange={setSizeDraft} />
             <Advanced
               ref={advancedRef}
               open={advanced}
@@ -495,7 +511,7 @@ export function DefinitionSheet({
           </SheetBody>
           <SheetFooter>
             <Button type="button" variant="outline" onClick={() => guard.confirm(onClose)}>Cancel</Button>
-            <Button type="submit" disabled={busy || !!conflict}>
+            <Button type="submit" disabled={busy || !!conflict || size.invalid}>
               {busy && <Loader2 className="animate-spin" />}{mode === "edit" ? "Save" : "Create agent"}
             </Button>
           </SheetFooter>

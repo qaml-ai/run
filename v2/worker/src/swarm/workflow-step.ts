@@ -1261,10 +1261,13 @@ export function createWorkflowExecutionController(
         spendLimitUsd: cfg.spendLimitUsd,
         builtins: cfg.builtins.filter((b) => b !== "delegate" && b !== "swarm" && b !== "workflows"),
         ...(cfg.repoId !== null ? { repoId: cfg.repoId } : {}),
+        // A sandbox replaces the whole policy. Copying the stored environment alone would clear
+        // the host's size instead of inheriting it when this step switches models.
+        ...(cfg.sandbox ? { sandbox: { ...cfg.sandbox, instanceType: cfg.instanceType } } : {}),
       };
       for (const k of [
         "language", "builtinTools", "approvalRequired", "skills", "tools", "mcpServers",
-        "thinkingLevel", "browser", "search", "network", "webTools", "webProviders", "workspace", "sandbox", "history",
+        "thinkingLevel", "browser", "search", "network", "webTools", "webProviders", "workspace", "history",
       ] as const) {
         if (cfg[k] !== undefined) (workerConfig as Record<string, unknown>)[k] = cfg[k];
       }

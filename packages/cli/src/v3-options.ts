@@ -72,6 +72,12 @@ export function optionHelp(op: V3Operation) {
   }
   if (fields[op]?.approvalRequired) lines.push('In --tools JSON, set "approvalSummary":"Refund ${{amount}}" to describe an approval using tool arguments.');
   if (fields[op]?.handoffTools) lines.push("Use --handoff-tools transfer,escalate to tag tools, or --handoff-tools '[]' to clear the list.");
+  if (fields[op]?.sandbox) lines.push(
+    'Use --sandbox \'{"instanceType":{"vcpu":8,"memoryMib":24576,"diskMb":40000}}\'',
+    'or --sandbox \'{"instanceType":"standard-4"}\'. This replaces the sandbox.',
+    "Larger sizes cost more per command second.",
+  );
+  if (op === "update_session_config") lines.push("Use --sandbox null to clear the environment and restore the default size.");
   if (fields[op]?.handedOff) lines.push("Filter by acknowledged handoff with --handed-off or --no-handed-off. Omit for both.");
   if (cursorField(op)) lines.push("Use --cursor to resume, --all to follow nextCursor (JSON array of pages).");
   if (op === "get_slot_history") lines.push(

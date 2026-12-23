@@ -1,6 +1,7 @@
 import { elicitation } from "@/lib/elicitation";
 import { useModelCatalog } from "@/lib/client/models";
 import { RunLimitFields } from "@/components/run-limits";
+import { SandboxSize } from "@/components/sandbox-size";
 import { WebProviderPicker } from "@/components/web-providers";
 import { useEffect, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Check, ChevronRight, Loader2 } from "lucide-react";
@@ -94,7 +95,7 @@ export function AgentSettings({ agent, sessionConfig, draft, onDraftChange, onSa
   const spendLimit = draft.spendLimit ?? amountText(agent.spendLimitUsd);
 
   const { changed, problems } = draftEdits(agent, draft);
-  const invalid = !!problems.model || !!problems.spendLimit || !!problems.runLimits;
+  const invalid = !!problems.model || !!problems.spendLimit || !!problems.runLimits || problems.sandbox;
   const dirty = Object.keys(changed).length > 0 || invalid;
   // The model and spend limit only change between runs; the API refuses while one is active.
   const waiting = agent.lastRun?.status === "input_required";
@@ -252,6 +253,10 @@ export function AgentSettings({ agent, sessionConfig, draft, onDraftChange, onSa
                   onChange={key => set({ mcpServers: servers.map(s => s === server ? withBearer(original, key) : s) })} />;
               })}
             </div>
+          </Section>
+
+          <Section title="Workspace" description="Choose the resources available to commands in this session.">
+            <SandboxSize saved={agent.sandbox} draft={draft.sandbox} onChange={sandbox => set({ sandbox })} />
           </Section>
 
           <Section title="Run limits" description="For this agent’s own runs. Leave a field blank to inherit the account default or type unlimited to disable that limit.">
@@ -475,7 +480,7 @@ function connectedExtras(agent: AgentDetail) {
 
 /** Why a save stopped, in plain words, and what did save before it. */
 function failureText(agent: AgentDetail, saved: SettingsField[], error: Error) {
-  const names: Record<SettingsField, string> = { credentials: "the credentials", mcpServers: "the MCP servers", runLimits: "the run limits", model: "the model", spendLimitUsd: "the helper agent spend limit", instructions: "the instructions", builtins: "the tools", webProviders: "the web providers" };
+  const names: Record<SettingsField, string> = { sandbox: "the sandbox size", credentials: "the credentials", mcpServers: "the MCP servers", runLimits: "the run limits", model: "the model", spendLimitUsd: "the helper agent spend limit", instructions: "the instructions", builtins: "the tools", webProviders: "the web providers" };
   const before = saved.length ? `Saved ${saved.map(field => names[field]).join(" and ")}. ` : "";
   const code = error instanceof ApiError ? error.code : undefined;
   const status = error instanceof ApiError ? error.status : undefined;

@@ -885,8 +885,6 @@ export class CamelFsClient {
       // it and the one that binds the classes) answers 503 camelfs_binding_pending and resets: the boot is retried, a
       // new stub each time, for about a minute (lib/transfer-window.ts). A refused attempt leaves no VM behind.
       return retryWhileBindingPending(() => this.lineageStub(req.lineage).bootOrReuseVm({
-        vcpus: 2,
-        memoryMiB: 2048,
         idleTimeoutS: defaultVmIdleTimeoutS(this.env),
         // A prewarm boots with a short idleTimeoutS; its first command raises it to the deployment's.
         activeIdleTimeoutS: defaultVmIdleTimeoutS(this.env),

@@ -9,6 +9,7 @@ import {
   normalizeInstanceType,
   VM_SIZE_SPECS,
   VM_SIZES,
+  vmSizeFromKey,
   vmSizeKey,
   vmSizesSupported,
   vmStartInstance,
@@ -54,6 +55,56 @@ describe("the instance types", () => {
     assert.equal(vmSizesSupported({ CAMELFS_CONTAINER_DO: ns }), false);
     assert.equal(vmSizesSupported({ CAMELFS_VM_SIZES: "on" }), false);
     assert.equal(vmSizesSupported({ CAMELFS_VM_SIZES: "on", CAMELFS_CONTAINER_DO: ns, CAMELFS_CONTAINER_URL: "http://127.0.0.1:1" }), false);
+  });
+});
+
+describe("custom Cloudflare instance types (V2-L91)", () => {
+  const min = { vcpu: 0.0625, memoryMib: 256, diskMb: 2000 };
+  const max = { vcpu: 8, memoryMib: 24576, diskMb: 40000 };
+
+  it("accepts the full per-resource ranges and passes the exact Cloudflare units at start", () => {
+    for (const size of [min, max, { vcpu: 4.5, memoryMib: 12289, diskMb: 20001 }]) {
+      const stored = normalizeInstanceType(size, SIZES_ON);
+      assert.deepEqual(stored, size);
+      assert.deepEqual(vmStartInstance(stored, {}), size);
+      assert.deepEqual(vmSizeFromKey(vmSizeKey(size)), size);
+      assert.deepEqual(billedInstanceType({ instanceType: size }, null, {} as never), size);
+    }
+    assert.throws(() => normalizeInstanceType(max, {}), (err: unknown) => err instanceof ApiError && err.status === 501);
+  });
+
+  it("rejects missing, malformed, non-finite, out-of-range and extra fields", () => {
+    for (const bad of [
+      { ...min, vcpu: 0.0624 }, { ...max, vcpu: 8.01 }, { ...min, vcpu: "1" }, { ...min, vcpu: NaN },
+      { ...min, vcpu: Infinity }, { ...min, memoryMib: 255 }, { ...max, memoryMib: 24577 },
+      { ...max, memoryMib: 512.5 }, { ...min, diskMb: 1999 }, { ...max, diskMb: 40001 },
+      { ...max, diskMb: 2000.5 }, { ...max, diskMb: null }, { ...max, diskGb: 40 },
+      { vcpu: 1, memoryMib: 512 }, { vcpu: 8, memory_mib: 24576, disk_mb: 40000 }, [max], vmSizeKey(max),
+    ]) {
+      assert.throws(() => normalizeInstanceType(bad, SIZES_ON), (err: unknown) =>
+        err instanceof ApiError && err.status === 400 && err.code === "invalid_instance_type" && /memoryMib/.test(err.message));
+    }
+  });
+
+  it("uses a canonical policy and usage key that cannot alias a different size", () => {
+    const key = "custom:8:24576:40000";
+    assert.equal(vmSizeKey({ diskMb: 40000, memoryMib: 24576, vcpu: 8 }), key);
+    assert.deepEqual(vmSizeFromKey(key), max);
+    assert.equal(vmSizeFromKey("standard-4"), "standard-4");
+    assert.equal(vmSizeFromKey(""), undefined);
+    assert.throws(() => vmSizeFromKey("custom:9:24576:40000"), /size_key/);
+    const policy = sandboxPolicyKeys(null, null, null, key);
+    for (const size of [{ ...max, vcpu: 7 }, { ...max, memoryMib: 24575 }, { ...max, diskMb: 39999 }]) {
+      assert.throws(() => assertSandboxPolicyConfirmed("VM", policy, { sizeKey: vmSizeKey(size) }), /instance type/);
+    }
+  });
+
+  it("charges custom CPU, binary RAM and decimal disk at the existing rates", () => {
+    assert.equal(vmUsdPerSecond(max), 0.0002228);
+    assert.equal(vmUsdPerSecond(min), 0.000002015);
+    assert.equal(vmUsdPerSecond({ vcpu: 1.5, memoryMib: 1536, diskMb: 2500 }), 0.000033925);
+    assert.equal(calculateVmCostUsd(3_600_000, max), 0.80208);
+    assert.equal(vmUsdPerSecond({ vcpu: 4, memoryMib: 12288, diskMb: 20000 }), vmUsdPerSecond("standard-4"));
   });
 });
 

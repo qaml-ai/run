@@ -5,7 +5,7 @@ from typing import Any
 import httpx
 import pytest
 
-from camelai_run import CamelRun, CamelRunError, RunStream, WebhookTestResult
+from camelai_run import AgentConfig, CamelRun, CamelRunError, RunStream, SandboxConfig, WebhookTestResult
 from conftest import API_KEY, BASE_URL, FakeAPI, json_response, run_record, sse_frame, sse_response
 
 AGENT = {"id": "agt_1", "key": "support", "agentToken": "agt_tok_x", "model": "openrouter/meta/muse-ember", "created": True}
@@ -25,6 +25,27 @@ def test_create_only_upsert(api: FakeAPI, client: CamelRun) -> None:
     assert "if-none-match" not in update.headers
     assert api.body(create) == {"instructions": "first"}
     assert api.body(update) == {"instructions": "second"}
+
+
+def test_custom_sandbox_size(api: FakeAPI, client: CamelRun) -> None:
+    sandbox: SandboxConfig = {"instanceType": {"vcpu": 8, "memoryMib": 24576, "diskMb": 40000}}
+    config: AgentConfig = {"sandbox": sandbox}
+    api.add("PUT", "/v2/agents/support", json_response({**AGENT, "sandbox": sandbox}))
+    agent = client.agents.upsert("support", config)
+    assert api.body(api.requests[-1]) == config
+    assert agent.summary["sandbox"] == sandbox
+    client.agents.upsert("support", sandbox={"instanceType": None})
+    assert api.body(api.requests[-1]) == {"sandbox": {"instanceType": None}}
+
+
+def test_upsert_clears_sandbox_only_when_explicit(api: FakeAPI, client: CamelRun) -> None:
+    api.add("PUT", "/v2/agents/support", json_response(AGENT))
+    client.agents.upsert("support", instructions="Keep the size.", repo_id=None)
+    assert api.body(api.requests[-1]) == {"instructions": "Keep the size."}
+    client.agents.upsert("support", {"sandbox": None}, repo_id=None)
+    assert api.body(api.requests[-1]) == {"sandbox": None}
+    client.agents.upsert("support", {"sandbox": {"instanceType": "standard-4"}}, sandbox=None)
+    assert api.body(api.requests[-1]) == {"sandbox": None}
 
 
 def test_missing_api_key(monkeypatch: pytest.MonkeyPatch) -> None:

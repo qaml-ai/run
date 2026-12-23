@@ -1,6 +1,7 @@
 // Regenerate with node --experimental-strip-types v2/scripts/v3-docs.ts from the repository root.
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { CUSTOM_VM_LIMITS, VM_SIZES } from "../shared/vm-size.ts";
 import { v3Routes, type V3Operation } from "../worker/src/v3-routes.ts";
 import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, v3ErrorCode } from "../worker/src/v3/model.ts";
 import { EVAL_MAX_TRIALS, EVAL_RESULTS_PAGE_MAX, REPLAY_FIELDS, type CaseResult, type EvalRunView, type TrialMetrics } from "../worker/src/evals/types.ts";
@@ -122,7 +123,8 @@ const browser = {
   evaluate: flag, credentials: list(text), maxSessions: { ...positive, maximum: 10 }, idleTimeoutSeconds: { type: "number", minimum: 30, maximum: 1200 },
 } satisfies Fields<NonNullable<AgentUpsertInput["browser"]>>;
 const sandbox = {
-  instanceType: cursor, idleTimeoutSeconds: nullableInt, prewarm: { enum: ["auto", "always", "never", null] },
+  instanceType: { oneOf: [ref("SandboxInstanceType"), { type: "null" }], description: "Null selects the deployment default." },
+  idleTimeoutSeconds: nullableInt, prewarm: { enum: ["auto", "always", "never", null] },
   packages: object({ system: list(text), pip: list(text), npm: list(text), cargo: list(text), go: list(text) }),
   setup: list({ anyOf: [text, object({ command: text, cwd: text }, "command")] }), env: stringMap,
   files: list(object({ path: text, data: { ...text, contentEncoding: "base64" } }, "path", "data")),
@@ -179,7 +181,12 @@ function agentBody(action: "create" | "replace" | "update") {
 
 const tokens = { inputTokens: int, outputTokens: int, cacheReadTokens: int, cacheWriteTokens: int, costUsd: usd };
 const usage = {
-  ...tokens, activeMs, costSource: text, vmMs: int, vmUsd: usd, vmMsByInstanceType: object(), environmentWaitMs: int,
+  ...tokens, activeMs, costSource: text, vmMs: int, vmUsd: usd,
+  vmMsByInstanceType: {
+    type: "object", additionalProperties: count,
+    description: "Command milliseconds by named size or custom:<vcpu>:<memoryMib>:<diskMb>.",
+  },
+  environmentWaitMs: int,
   vmBootMs: int, vmCommitMs: int, vmCommitPhasesMs: object(), webSearches: int, webFetches: int, webExtracts: int,
   webScreenshots: int, webSearchUsd: usd, browserCalls: int, browserMs: int, browserUsd: usd, byok: flag,
   reasoningRetries: int, firstToolMs: int, firstTokenMs: int, vmBootSource: text,
@@ -291,6 +298,20 @@ const schemas = {
     firstSeen: text, lastSeen: text, consoleUrl: text, sampleSummary: text,
     exampleRuns: list(object({ sessionId: text, runId, stepId: text, ts: text, recovered: flag, runStatus: text, consoleUrl: text })),
   }, "id", "key", "state", "actor", "at", "version"),
+  SandboxInstanceType: {
+    description: "Cloudflare workspace VM size. Larger sizes cost more per command second.",
+    oneOf: [
+      { ...text, enum: VM_SIZES },
+      {
+        ...object({
+          vcpu: { type: "number", ...CUSTOM_VM_LIMITS.vcpu },
+          memoryMib: { ...int, ...CUSTOM_VM_LIMITS.memoryMib },
+          diskMb: { ...int, ...CUSTOM_VM_LIMITS.diskMb },
+        }, "vcpu", "memoryMib", "diskMb"),
+        additionalProperties: false,
+      },
+    ],
+  },
   AgentConfig: { ...object(agentDefaults), additionalProperties: false },
   Agent: object({ ...identity, config: ref("AgentConfig"), createdAt: int, updatedAt: int }, "id", "slug", "name", "config"),
   Input: object({
@@ -310,7 +331,7 @@ const schemas = {
     createdAt: int, updatedAt: int, isRunning: flag, waitingForAnswer: flag, failedRuns24h: int,
     lastRun: { ...object({ id: text, status: runStatus, at: int, error: object({ code: text, providerError: text }) }), type: ["object", "null"] },
     created: flag, run: ref("Run"), engine: { const: "pi" }, builtinTools: nullableList(text), language: cursor,
-    sandbox: object(), sandboxStatus: object(),
+    sandbox: object({ ...sandbox, instanceType: ref("SandboxInstanceType") }), sandboxStatus: object(),
     sessionToken: { ...text, readOnly: true, description: "Only on authorized creation. Keep private." },
   }, "id", "key", "state", "agent", "agentId", "agentName"),
   Deletion: object({
@@ -462,6 +483,7 @@ const operations: Record<V3Operation, Operation> = {
       instructions: text, systemPrompt: { ...text, description: "Alias for instructions" },
       tools: config.tools, mcpServers: config.mcpServers, builtins: config.builtins,
       builtinTools: { ...list(text), type: ["array", "null"] }, skills: list(text), approvalRequired: list(text),
+      sandbox: agentDefaults.sandbox,
     }), minProperties: 1, additionalProperties: false, description: "Omitted settings stay unchanged. Empty arrays clear tools and MCP servers." },
   },
   update_session_model: {

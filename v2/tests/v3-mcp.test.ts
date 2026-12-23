@@ -37,7 +37,7 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     const list = await tools(path);
     assert.equal(list.length, 112);
     assert.equal(createHash("sha256").update(JSON.stringify(list)).digest("hex"),
-      "319e21d7c9b17718f2f91f65db6cf7c5ab1a47d7914ad1dc2d416d27c7f2334f", path);
+      "9b59c2febd8edc8dc8dae23bf4e3c4e60314b10805386c606d89a2c1412af898", path);
   }
   const catalog = await tools("/v3/mcp");
   assert.deepEqual(catalog.map(tool => tool.name).sort(), Object.keys(v3Routes).sort());
@@ -67,6 +67,22 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
       }
     }
     if (name === "list_sessions") assert.ok("state" in fields && !("status" in fields));
+    if (["create_agent", "replace_agent", "update_agent", "create_session", "update_session_config"].includes(name)) {
+      const sandbox = (fields.sandbox as { anyOf: any[] }).anyOf.find(s => s.type === "object");
+      const size = sandbox.properties.instanceType;
+      const variants = size.anyOf.flatMap((v: any) => v.anyOf ?? [v]);
+      assert.deepEqual(variants.find((v: any) => v.type === "string").enum,
+        ["standard-1", "standard-2", "standard-3", "standard-4"], name);
+      assert.ok(variants.some((v: any) => v.type === "null"), name);
+      const custom = variants.find((v: any) => v.type === "object");
+      assert.equal(custom.additionalProperties, false);
+      assert.deepEqual(custom.required, ["vcpu", "memoryMib", "diskMb"]);
+      assert.deepEqual(custom.properties, {
+        vcpu: { type: "number", minimum: 0.0625, maximum: 8 },
+        memoryMib: { type: "integer", minimum: 256, maximum: 24576 },
+        diskMb: { type: "integer", minimum: 2000, maximum: 40000 },
+      }, name);
+    }
     if (name === "list_runs" || name === "summarize_runs") {
       for (const field of ["agent", "agentId", "agentSlug", "status", "personId", "handedOff"]) assert.ok(field in fields, name + "." + field);
     }

@@ -17,6 +17,7 @@ import { lazy } from "./lib/lazy.ts";
 import { withTraceparent } from "./lib/traceparent.ts";
 import { MAX_WAIT_SECONDS, traceparentField, parseTaskId, resolveWaitMs, waitSecondsSchema } from "./run-poll.ts";
 import { normalizeSandboxInput } from "./lib/agent-policy.ts";
+import { CUSTOM_VM_LIMITS, VM_SIZES } from "../../shared/vm-size.ts";
 import {
   codingTaskView,
   DELEGATE_DEFAULT_BUDGET_USD,
@@ -61,6 +62,18 @@ const githubRepoSchema = z.strictObject({
   readOnly: z.boolean().optional().describe("Read-only clone; omit tokens"),
 }, { error: (iss) => (iss.code === "unrecognized_keys" ? TOKEN_REFUSED : undefined) });
 
+const { vcpu, memoryMib, diskMb } = CUSTOM_VM_LIMITS;
+export const sandboxField = z.looseObject({
+  instanceType: z.union([
+    z.enum(VM_SIZES),
+    z.strictObject({
+      vcpu: z.number().min(vcpu.minimum).max(vcpu.maximum),
+      memoryMib: z.int().min(memoryMib.minimum).max(memoryMib.maximum),
+      diskMb: z.int().min(diskMb.minimum).max(diskMb.maximum),
+    }),
+  ]).nullable().optional().describe("Larger sizes cost more. Null uses the deployment default."),
+}).nullable().optional().describe("Sandbox environment and VM size. Null resets both.");
+
 /**
  * The coding fields of `upsert_agent`, `start_agent` and `configure_agent` (`githubRepos`, `sandbox`, `network`
  * as `PUT /v2/agents/:key` takes them, without a raw token).
@@ -68,8 +81,12 @@ const githubRepoSchema = z.strictObject({
 export const codingAgentFieldsSchema = {
   githubRepos: z.array(githubRepoSchema).max(16).nullable().optional()
     .describe("GitHub repos via stored credentials; null clears"),
-  sandbox: z.record(z.string(), z.unknown()).nullable().optional()
-    .describe("Sandbox env config; null resets"),
+  // Four v2 tools share a tight tools/list budget. Validate via splitSandboxInput on every write.
+  sandbox: z.looseObject({
+    instanceType: z.unknown().optional().describe(
+      `standard-1..4, null or {vcpu ${vcpu.minimum}–${vcpu.maximum}, memoryMib int ${memoryMib.minimum}–${memoryMib.maximum}, diskMb int ${diskMb.minimum}–${diskMb.maximum}}`,
+    ),
+  }).nullable().optional().describe("Null resets sandbox."),
   network: z.strictObject({
     allowedHosts: z.array(z.string()).optional(),
     blockedHosts: z.array(z.string()).optional(),

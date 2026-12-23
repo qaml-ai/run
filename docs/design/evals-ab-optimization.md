@@ -392,7 +392,7 @@ The search space is an **allowlist**. Security-relevant fields are never touched
 | `model` | discrete | A user-provided list. Every entry must resolve to a price, or the optimization is refused up front. |
 | Thinking budget | discrete | `off`, `low`, `medium`, `high`, once the agent config exposes it (in progress elsewhere). |
 | `temperature` | discrete | Where the provider honours it. |
-| `sandbox.instanceType` | discrete | `standard-1` … `standard-4`. Trades VM cost against latency. |
+| `sandbox.instanceType` | discrete | Named sizes `standard-1` … `standard-4` or explicit custom resource combinations. Trades VM cost against latency. |
 | `outcome.maxIterations` | discrete | `0` (no in-run loop) … `5`. The in-run outcome loop trades cost and latency against success. |
 | `runLimits.maxResponses` | discrete | Caps runaway runs. |
 

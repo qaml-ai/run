@@ -96,7 +96,11 @@ class _Operations(Generic[_Result]):
         return self._send("POST", "/v3/sessions/reset-models", options)
 
     def update_session_config(self, session: str, **options: Any) -> _Result:
-        """Replace supplied settings. Empty tools or mcp_servers lists clear them."""
+        """Replace supplied settings. Empty tools or mcp_servers lists clear them.
+
+        Pass a SandboxConfig as sandbox to replace the environment and VM size.
+        Pass sandbox=None to clear both, or omit sandbox to keep both.
+        """
         return self._send("PATCH", f"/v3/sessions/{_segment(session)}/config", options)
 
     def update_session_model(self, session: str, **options: Any) -> _Result:

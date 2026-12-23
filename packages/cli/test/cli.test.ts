@@ -44,6 +44,18 @@ describe("camelrun against the v2 API stub", () => {
     assert.ok(all.length > available.length);
   });
 
+  it("sends custom sandbox sizes intact and only on agent upsert", async () => {
+    const sandbox = { instanceType: { vcpu: 8, memoryMib: 24576, diskMb: 40000 }, prewarm: "never" };
+    const result = await cli(["agents", "upsert", "large", "--sandbox", JSON.stringify(sandbox)]);
+    assert.equal(result.code, 0, result.err);
+    assert.deepEqual(stub.requests.at(-1)?.body, { sandbox });
+    const before = stub.requests.length;
+    assert.equal((await cli(["agents", "upsert", "large", "--sandbox", "{"])).code, 1);
+    assert.equal((await cli(["agents", "get", "large", "--sandbox", "{}"])).code, 1);
+    assert.equal(stub.requests.length, before);
+    assert.match((await cli(["--help"])).out, /instanceType/);
+  });
+
   it("upserts, runs, streams and reads history", async () => {
     const config = join(dir, "agent.json");
     writeFileSync(config, JSON.stringify({ instructions: "Be concise.", builtins: ["web_fetch"] }));

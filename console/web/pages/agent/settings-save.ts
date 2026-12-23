@@ -1,4 +1,6 @@
 import { parseLimits, sameLimits, type LimitDraft } from "@/lib/run-limits";
+import { parseSize, type SizeDraft, type SizeEdit } from "@/lib/sandbox-size";
+import { vmSizeKey } from "../../../../v2/shared/vm-size";
 import { api as defaultApi, ApiError, type AgentDetail, type BuiltinSuite } from "@/lib/api";
 
 /**
@@ -20,7 +22,7 @@ import { api as defaultApi, ApiError, type AgentDetail, type BuiltinSuite } from
  * save; whatever saved before it stays saved and is reported.
  */
 
-export type SettingsField = "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders" | "runLimits" | "credentials" | "mcpServers";
+export type SettingsField = "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders" | "runLimits" | "credentials" | "mcpServers" | "sandbox";
 
 type Connections = Partial<Pick<AgentDetail, "credentials" | "mcpServers">>;
 
@@ -34,6 +36,7 @@ export function withBearer(server: AgentDetail["mcpServers"][number], credential
 
 /** The fields a person changed, already parsed. Leave a field out when it's unchanged. */
 export interface AgentEdits extends Connections {
+  sandbox?: SizeEdit;
   model?: string;
   spendLimitUsd?: number;
   runLimits?: AgentDetail["runLimits"];
@@ -44,6 +47,7 @@ export interface AgentEdits extends Connections {
 
 /** What the form holds that differs from the agent, as typed. The session page keeps it, so it survives a tab switch. */
 export interface SettingsDraft extends Connections {
+  sandbox?: SizeDraft;
   instructions?: string;
   model?: string;
   builtins?: BuiltinSuite[];
@@ -53,6 +57,7 @@ export interface SettingsDraft extends Connections {
 }
 
 const DRAFT_KEY: Record<SettingsField, keyof SettingsDraft> = {
+  sandbox: "sandbox",
   credentials: "credentials",
   mcpServers: "mcpServers",
   instructions: "instructions",
@@ -88,7 +93,9 @@ function parseAmount(text: string): number | undefined {
 export function draftEdits(agent: AgentForSave, draft: SettingsDraft) {
   const spend = draft.spendLimit === undefined ? undefined : parseAmount(draft.spendLimit);
   const limits = parseLimits(agent.runLimits, draft.runLimits ?? {});
+  const size = parseSize(agent.sandbox, draft.sandbox);
   const edits: AgentEdits = {
+    sandbox: size.edit,
     credentials: draft.credentials,
     mcpServers: draft.mcpServers,
     runLimits: limits.changed,
@@ -99,6 +106,7 @@ export function draftEdits(agent: AgentForSave, draft: SettingsDraft) {
     spendLimitUsd: spend,
   };
   const problems = {
+    sandbox: size.invalid,
     runLimits: limits.errors,
     model: draft.model !== undefined && !draft.model.trim() ? "Pick a model." : undefined,
     spendLimit: draft.spendLimit !== undefined && spend === undefined ? "Use an amount of $0 or more, like 10 or 2.50." : undefined,
@@ -109,7 +117,7 @@ export function draftEdits(agent: AgentForSave, draft: SettingsDraft) {
 /** True when the draft has anything to save or to fix. */
 export function draftIsDirty(agent: AgentForSave, draft: SettingsDraft) {
   const { changed, problems } = draftEdits(agent, draft);
-  return Object.keys(changed).length > 0 || !!problems.model || !!problems.spendLimit || !!problems.runLimits;
+  return Object.keys(changed).length > 0 || !!problems.model || !!problems.spendLimit || !!problems.runLimits || problems.sandbox;
 }
 
 export interface SaveStep {
@@ -124,7 +132,7 @@ export interface SaveResult {
   failed?: { fields: SettingsField[]; error: Error };
 }
 
-type AgentForSave = Connections & Pick<AgentDetail, "id" | "key" | "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders" | "runLimits">;
+type AgentForSave = Connections & Pick<AgentDetail, "id" | "key" | "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders" | "runLimits" | "sandbox">;
 
 /** Same tools, whatever the order or repeats. */
 const sameTools = (a: readonly string[], b: readonly string[]) => {
@@ -136,6 +144,7 @@ const sameTools = (a: readonly string[], b: readonly string[]) => {
 /** Only the edits that differ from what the agent has now. */
 export function changedEdits(agent: AgentForSave, edits: AgentEdits): AgentEdits {
   const out: AgentEdits = {};
+  if (edits.sandbox && vmSizeKey(edits.sandbox.instanceType) !== vmSizeKey(agent.sandbox?.instanceType)) out.sandbox = edits.sandbox;
   if (edits.credentials !== undefined && JSON.stringify(edits.credentials) !== JSON.stringify(agent.credentials ?? [])) out.credentials = edits.credentials;
   if (edits.mcpServers && JSON.stringify(edits.mcpServers) !== JSON.stringify(agent.mcpServers)) out.mcpServers = edits.mcpServers;
   const model = edits.model?.trim();
@@ -166,6 +175,10 @@ export function planAgentSave(agent: AgentForSave, edits: AgentEdits): SaveStep[
   }
   const put: Record<string, unknown> = {};
   const putFields: SettingsField[] = [];
+  if (changed.sandbox) {
+    put.sandbox = { ...agent.sandbox, ...changed.sandbox };
+    putFields.push("sandbox");
+  }
   for (const name of ["credentials", "mcpServers"] as const) {
     if (changed[name] !== undefined) {
       put[name] = changed[name];
@@ -202,6 +215,9 @@ export async function saveAgentSettings(agent: AgentForSave, edits: AgentEdits, 
         // A PUT to a name nobody has creates an agent; make sure this one is still there under the same name.
         const current = await call<AgentDetail>(`/v2/agents/${encodeURIComponent(agent.id)}`);
         if (current.key !== agent.key) throw new ApiError(409, "This agent's name changed. Reload the page and try again.", "key_changed");
+        if (step.fields.includes("sandbox") && JSON.stringify(current.sandbox) !== JSON.stringify(agent.sandbox)) {
+          throw new ApiError(409, "The sandbox settings changed. Reload the page and try again.");
+        }
         for (const name of ["credentials", "mcpServers"] as const) {
           if (step.fields.includes(name) && JSON.stringify(current[name]) !== JSON.stringify(agent[name])) {
             throw new ApiError(409, "This agent’s connections changed. Reload the page and try again.");

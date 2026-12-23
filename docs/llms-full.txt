@@ -561,9 +561,14 @@ when the response omits cost. Estimates use live rates, including UTC price wind
   - Agents and definitions accept and store `idleTtlSeconds` for v1 compatibility. It has no effect in v2.
     Idle agents never expire. camelRun keeps the agent and its committed `/workspace` files regardless of inactivity.
     Pending human inputs expire after 14 days by default.
+  - `sandbox.instanceType` accepts `standard-1` through `standard-4`, null for the hosted default
+    (`standard-2`, 1 vCPU, 6 GiB, 12 GB), or a custom object. Use all three fields, for example
+    `{"vcpu":8,"memoryMib":24576,"diskMb":40000}`. Limits are 0.0625–8 vCPU, 256–24576 whole MiB
+    of RAM and 2000–40000 whole MB of disk. Larger sizes cost more, up to $0.0002228 per command second.
+    An update replaces the entire `sandbox` field. Include any environment settings you want to keep.
   - After the last command, the workspace container stops after 60 seconds for new and unfunded accounts or
     300 seconds for funded, staff and operator accounts. The agent's `sandbox.idleTimeoutSeconds` overrides
-    these defaults (60–540 seconds at the default size, less at larger sizes).
+    these defaults (60–540 seconds at the default size). At 24 GiB and 40 GB, the maximum is 159 seconds, including for funded accounts.
   - `browser: { provider: "cloudflare", engine?: "kitesurf" | "chromium" } | { provider: "cdp" } | { provider: "browser-use" }` (or `null` to
     clear) says where the `browser_*` tools run. The default is Cloudflare Browser Run with Kitesurf (a deployment
     can change its default with `BROWSER_DEFAULT_ENGINE`; production sets `kitesurf`); `engine` sets this agent's default, and a tool call's

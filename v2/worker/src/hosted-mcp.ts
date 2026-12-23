@@ -41,7 +41,7 @@ import { registerMediaTools, runLimitFields } from "./hosted-mcp-media.ts";
 import { registerAdminTools } from "./hosted-mcp-admin.ts";
 import { collectSensitiveStrings, isSensitiveMcpTool, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
 import { errorGuidance } from "./lib/mcp-errors.ts";
-import { CODING_MCP_INSTRUCTIONS, registerCodingTools } from "./hosted-mcp-coding.ts";
+import { CODING_MCP_INSTRUCTIONS, registerCodingTools, sandboxField } from "./hosted-mcp-coding.ts";
 import type { AgentDO } from "./agent-do.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
 import { startPreparedRun, type RunCredentials } from "./agent-run-start.ts";
@@ -1699,7 +1699,7 @@ export function createTenantMcpServer(
   // ---- Agents & Messaging ----
 
   register("definition_agents", "List a definition's agents",
-    "List agents associated with a given definition slug (paginated, bounded).",
+    "Page through agents for a definition slug.",
     {
       definitionId: definitionIdParam.optional().describe("Definition slug to filter agents by"),
       definition: definitionIdParam.optional().describe("Alias for definitionId"),
@@ -1712,7 +1712,7 @@ export function createTenantMcpServer(
     }, { scope: "agent:read", skipCap: true });
 
   register("list_agents", "List agents",
-    "List durable keyed agents in this account with optional pagination, sort order, and prefix/definition filtering (bounded).",
+    "Page through this account's agents by prefix or definition.",
     {
       ...paginationSchema,
       order: listAgentsOrderField,
@@ -1753,20 +1753,21 @@ export function createTenantMcpServer(
       builtins: z.array(z.string()).optional().describe("Built-in tools for an agent without a definition. telemetry grants read-only account-wide runs, issues and admission events."),
       builtinTools: agentUpsertFields.builtinTools,
       browser: agentUpsertFields.browser,
+      sandbox: sandboxField,
       webProviders: agentUpsertFields.webProviders,
-    }, addAnn, async ({ key, definition, model, systemPrompt, systemPromptAppend, builtins, builtinTools, browser, webProviders }) => {
+    }, addAnn, async ({ key, definition, model, systemPrompt, systemPromptAppend, builtins, builtinTools, browser, sandbox, webProviders }) => {
       if (definition && (systemPrompt !== undefined || systemPromptAppend !== undefined || builtins !== undefined || builtinTools !== undefined)) {
         throw new ApiError(400, "invalid_request", "Use the definition's instructions and built-ins, or omit definition to supply your own.");
       }
       const instructions = [systemPrompt, systemPromptAppend].filter((part) => part !== undefined).join("\n\n");
       return upsertAgent({ key, ifNoneMatch: "*", ...pickDefined({
-        definition, model, builtins, builtinTools, browser, webProviders,
+        definition, model, builtins, builtinTools, browser, sandbox, webProviders,
         instructions: systemPrompt !== undefined || systemPromptAppend !== undefined ? instructions : undefined,
       }) });
     }, { scope: "agent:admin" });
 
   register("upsert_agent", "Create or update agent",
-    "Create an agent or replace selected settings on an existing agent with the same key. Its settings can be overwritten; history is retained. Does not send a message.",
+    "Create an agent or overwrite selected settings by key. Keeps history and sends no message.",
     agentUpsertFields, { ...destructiveAnn, idempotentHint: true }, upsertAgent, { scope: "agent:admin" });
 
   register("start_agent", "Start an agent",

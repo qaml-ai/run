@@ -53,6 +53,39 @@ test("agent writes keep secretsFrom out of the defaults", async () => {
   await client.agents.update("copy", {}, options);
 });
 
+test("custom sandbox resources round-trip on agents and new sessions", async () => {
+  const sandbox = { instanceType: { vcpu: 8, memoryMib: 24576, diskMb: 40000 } };
+  const client = new CamelRunV3({ apiKey: "test", fetch: async (url, init) => {
+    const body = JSON.parse(String(init?.body));
+    assert.deepEqual(body.sandbox, sandbox);
+    return Response.json(url.endsWith("/sessions") ? body : { config: body });
+  } });
+  if (false) {
+    // @ts-expect-error Custom sizes require memoryMib and diskMb.
+    client.sessions.create({ sandbox: { instanceType: { vcpu: 8 } } });
+    // @ts-expect-error Cloudflare has no named preset above standard-4.
+    client.agents.update("large", { sandbox: { instanceType: "standard-5" } });
+  }
+  const agent = await client.agents.update("large", { sandbox });
+  assert.deepEqual(agent.config.sandbox?.instanceType, sandbox.instanceType);
+  const session = await client.sessions.create({ sandbox });
+  assert.deepEqual(session.sandbox?.instanceType, sandbox.instanceType);
+});
+
+test("session updates replace or clear the sandbox without sending other settings", async () => {
+  const sent: unknown[] = [];
+  const client = new CamelRunV3({ apiKey: "test", fetch: async (url, init) => {
+    assert.equal(new URL(url).pathname, "/v3/sessions/build/config");
+    assert.equal(init?.method, "PATCH");
+    sent.push(JSON.parse(String(init?.body)));
+    return Response.json({});
+  } });
+  const sandbox = { instanceType: { vcpu: 8, memoryMib: 24576, diskMb: 40000 } };
+  await client.sessions.updateConfig("build", { sandbox });
+  await client.sessions.updateConfig("build", { sandbox: null });
+  assert.deepEqual(sent, [{ sandbox }, { sandbox: null }]);
+});
+
 test("session uploads return references ready to send", async () => {
   const files = [{ path: "uploads/id/a", commit: "a".repeat(64), contentType: "text/plain" }];
   const input = [{ name: "a", text: "hello" }];

@@ -40,7 +40,7 @@ import { normalizeNetworkPolicy, type NetworkPolicy } from "../lib/network-polic
 import { egressSecretsShellEnv, githubTokenAliasEnv, normalizeEgressSecrets, vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { sandboxServicesKey, type SandboxService } from "../lib/sandbox-env.ts";
-import { effectiveVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
+import { deploymentVmSize, effectiveVmSize, isVmSize, invalidInstanceType, vmInstanceSpec, vmSizeFromKey, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { clampVmIdleTimeoutS, VM_IDLE_TIMEOUT_HARD_MAX_S } from "../lib/vm-idle.ts";
 import { logEvent, singleFlight } from "../lib/reliable.ts";
 import {
@@ -555,7 +555,9 @@ export function activeIdleTimeoutFor(
   if (!admission || admission.vmTimeCounted !== false) return requested;
   const n = Number(env.CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S ?? 300);
   const long = Number.isFinite(n) && n > 0 ? Math.floor(n) : 300;
-  return Math.max(requested, Math.min(long, VM_IDLE_TIMEOUT_HARD_MAX_S));
+  // Larger custom VMs can spend the idle budget before the usual funded timeout.
+  const window = agent && typeof agent.size === "object" ? clampVmIdleTimeoutS(long, agent.size) : Math.min(long, VM_IDLE_TIMEOUT_HARD_MAX_S);
+  return Math.max(requested, window);
 }
 
 export const VM_BOOT_PHASES = [
@@ -3606,8 +3608,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const refName = (req.ref ?? "").trim() || DEFAULT_REF;
     const holder = (req.holder ?? "").trim() || "default";
     const activation = activationOf(this.activation, requestedAt);
-    const vcpus = req.vcpus && req.vcpus > 0 ? req.vcpus : 2;
-    const memoryMiB = req.memoryMiB && req.memoryMiB > 0 ? req.memoryMiB : 2048;
     const idleTimeoutS = req.idleTimeoutS && req.idleTimeoutS > 0 ? req.idleTimeoutS : 300;
     const activeIdleTimeoutS = Math.max(idleTimeoutS, req.activeIdleTimeoutS && req.activeIdleTimeoutS > 0 ? req.activeIdleTimeoutS : 0);
     const leaseS = req.leaseS && req.leaseS > 0 ? req.leaseS : 600;
@@ -3633,11 +3633,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       throw new ApiError(400, "invalid_request", "servicesKey does not match services");
     }
     const size = req.size ?? null;
-    if (size !== null && !isVmSize(size)) throw new ApiError(400, "invalid_instance_type", `instance type must be one of ${VM_SIZES.join(", ")}`);
+    if (size !== null && !isVmSize(size)) throw invalidInstanceType("size");
     // The caller's form ("" for the deployment's default) is what it confirms; the row and the container hold the
-    // instance type the VM really runs at, always named, so a VM booted at another default is never reused as this one.
+    // effective instance type the VM really runs at, so a VM booted at another default is never reused as this one.
     const sizeKey = vmSizeKey(size);
     const effective = effectiveVmSize(size, this.env);
+    const effectiveKey = vmSizeKey(effective);
+    const spec = vmInstanceSpec(effective);
 
     // Every Cloudflare Container VM runs in root-in-userns mode ("root users") and must confirm access.rootUsers: true.
     // A local dev/test daemon reached via CAMELFS_CONTAINER_URL runs outside a dedicated container without rootns.
@@ -3652,7 +3654,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         stripLegacyRootUsersPrefix(existing.access_key ?? "") !== accessKey ||
         (requireRootUsers && !isVmRootUsers(existing)) ||
         (existing.env_key ?? "") !== envKey ||
-        (existing.size_key ?? "") !== effective ||
+        (existing.size_key ?? "") !== effectiveKey ||
         (existing.services_key ?? "") !== servicesKey)
     ) {
       // Booted under another network, workspace, root-mode or environment policy (including warm pre-Phase-2 non-root
@@ -3671,7 +3673,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           const reuseAdmission = await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(existing.vm_id,meta.lineage);
           const reuseActiveIdleS = activeIdleTimeoutFor(this.env, activeIdleTimeoutS, reuseAdmission, {
             agentS: req.requestedIdleTimeoutS,
-            size: isVmSize(existing.size_key) ? existing.size_key : effective,
+            size: effective,
           });
           const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
           this.sql.exec(
@@ -3879,8 +3881,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       holder,
       lease.epoch,
       lease.commit,
-      vcpus,
-      memoryMiB,
+      spec.vcpu,
+      spec.memoryGib * 1024,
       idleTimeoutS,
       now,
       now,
@@ -3888,7 +3890,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       networkKey,
       accessKey,
       envKey,
-      effective,
+      effectiveKey,
       bootActiveIdleS,
       servicesKey,
       requireRootUsers ? 1 : 0,
@@ -4230,7 +4232,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if (req.envKey !== undefined && (vm.env_key ?? "") !== req.envKey) {
         throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs another sandbox environment`);
       }
-      if (req.sizeKey !== undefined && (vm.size_key ?? "") !== (req.sizeKey === "" ? effectiveVmSize(null, this.env) : req.sizeKey)) {
+      if (req.sizeKey !== undefined && (vm.size_key ?? "") !== (req.sizeKey === "" ? deploymentVmSize(this.env) : req.sizeKey)) {
         // A VM booted before sizes (size_key "") or at another default is replaced, never run as this size.
         throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs at another instance type`);
       }
@@ -4274,9 +4276,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     // busy_until is the durable form of activeExecs: a reaper on a fresh isolate honours it too.
     const keepAliveUntil = startedAt + timeoutS * 1000 + EXEC_LEASE_GRACE_MS;
     // The agent's own idle window raises a VM it already holds (activeIdleTimeoutFor; never lowers it).
+    const instanceType = vmSizeFromKey(vm.size_key);
     let requestedIdleS = 0;
     if (req.requestedIdleTimeoutS && req.requestedIdleTimeoutS > 0) {
-      const size = isVmSize(vm.size_key) ? vm.size_key : effectiveVmSize(null, this.env);
+      const size = instanceType ?? deploymentVmSize(this.env);
       requestedIdleS = clampVmIdleTimeoutS(req.requestedIdleTimeoutS, size);
     }
     // The leases outlive the command by the VM's idle window, so the reaper stops an idle VM at its idle timeout, not
@@ -4340,7 +4343,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const responseFor = (commit: CamelFsVmExecResult["commit"]): CamelFsVmExecResult => ({
       execId,
       // The instance type this VM runs at: what its VM time is billed at.
-      ...(isVmSize(vm.size_key) ? { instanceType: vm.size_key } : {}),
+      ...(instanceType ? { instanceType } : {}),
       exitCode: execOut.exitCode,
       stdout,
       stderr,

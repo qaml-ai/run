@@ -1,6 +1,7 @@
 import { Button } from "@/components/ui/button";
 import type { Agent } from "@/lib/client/types";
 import { plural } from "@/lib/format";
+import { sizeSummary } from "@/lib/sandbox-size";
 
 function Chip({ name, tag }: { name: string; tag?: string }) {
   return (
@@ -60,6 +61,7 @@ export function SetupCard({ agent, onEdit }: { agent: Agent; onEdit: () => void 
       {tools.length > 0 && <Row label="Your tools">{tools.map(tool => <Chip key={`${tool.tag ?? ""}${tool.name}`} {...tool} />)}</Row>}
       {builtins.length > 0 && <Row label="Built-in tools">{builtins.map(name => <Chip key={name} name={name} />)}</Row>}
       {skills.length > 0 && <Row label="Skills">{skills.map(name => <Chip key={name} name={name} />)}</Row>}
+      {config.sandbox?.instanceType && <Row label="Sandbox size">{sizeSummary(config.sandbox.instanceType)}</Row>}
     </div>
   );
 }

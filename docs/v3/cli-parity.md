@@ -59,7 +59,7 @@ Keep the source outside the JSON supplied with `--data` or `--config`.
 | `delete_session` | `camelrun v3 sessions delete <session> --yes` | Query | `--keep-repo` |
 | `get_session_deletion` | `camelrun v3 sessions deletion <session>` | Direct | Deletion progress |
 | `reset_session_models` | `camelrun v3 sessions reset-models` | New | `--ids` or `--model-differs`, `--agent`, `--dry-run`, `--cursor`, `--all` |
-| `update_session_config` | `camelrun v3 sessions config <session>` | New | `--instructions`, `--system-prompt`, `--tools`, `--mcp-servers`, `--builtins`, `--builtin-tools`, `--skills`, `--approval-required` |
+| `update_session_config` | `camelrun v3 sessions config <session>` | New | `--instructions`, `--system-prompt`, `--tools`, `--mcp-servers`, `--builtins`, `--builtin-tools`, `--skills`, `--approval-required`, `--sandbox` |
 | `update_session_model` | `camelrun v3 sessions model <session>` | Body | `--model`, `--expected-model`, `--key-scope` |
 | `update_session_spend_limit` | `camelrun v3 sessions spend-limit <session>` | Body | `--spend-limit-usd`, `--expected-spend-limit-usd` |
 | `ensure_session_repo` | `camelrun v3 sessions repo <session>` | Direct | Repository details |
@@ -127,6 +127,9 @@ parameter for checking availability.
 ## Session and run inputs in OpenAPI
 
 - `sessions create` accepts `--skills`, `--sandbox`, `--workspace` and `--prompt`.
+- `sessions config <session> --sandbox '{"instanceType":{"vcpu":8,"memoryMib":24576,"diskMb":40000}}'`
+  replaces the whole sandbox on an existing session. Include any other sandbox settings to keep.
+  Use `--sandbox null` to clear the environment and restore the default size.
 - `sessions message` and `sessions run` accept `--max-steps` to limit the number of steps in a run.
 - `sessions import-history` accepts `--compaction` as JSON.
 - `runs stateless` takes `--images` as a JSON array with `mediaType` and base64 `data` per image.

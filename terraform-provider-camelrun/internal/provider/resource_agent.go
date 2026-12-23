@@ -113,7 +113,7 @@ func agentSchema() schema.Schema {
 		Computed:            true,
 	}
 	attrs["effective_instance_type"] = schema.StringAttribute{
-		MarkdownDescription: "The instance type the agent's VMs start at (the deployment's default when `sandbox.instance_type` is unset).",
+		MarkdownDescription: "The VM size in use, either a named size or `custom:<vcpu>:<memoryMib>:<diskMb>`.",
 		Computed:            true,
 	}
 	attrs["keep_repo_on_destroy"] = schema.BoolAttribute{
@@ -316,7 +316,10 @@ func agentState(s schema.Schema, api map[string]any, prior values) values {
 		if prior != nil {
 			priorSandbox = prior["sandbox"]
 		}
-		if !known(priorSandbox) && !sandboxHasEnvironment(sb) {
+		if size, custom := sb["instanceType"].(map[string]any); custom {
+			// Deployment defaults are always named, so an explicit custom size survives import.
+			effectiveInstance = fmt.Sprintf("custom:%v:%v:%v", size["vcpu"], size["memoryMib"], size["diskMb"])
+		} else if !known(priorSandbox) && !sandboxHasEnvironment(sb) {
 			delete(api, "sandbox")
 		} else if known(priorSandbox) {
 			if po, ok := priorSandbox.(basetypes.ObjectValue); ok && po.Attributes()["instance_type"].IsNull() {

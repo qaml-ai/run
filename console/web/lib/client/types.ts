@@ -86,7 +86,8 @@ export type McpServer = {
   denyTools?: string[]; mutatingTools?: string[]; idempotentTools?: string[]; readOnlyTools?: string[]; deferred?: boolean;
   vaultOAuth?: { facade: "cma" | "oai"; credentialId: string }; vaultWag?: { facade: "cma"; credentialId: string };
 };
-type InstanceType = "standard-1" | "standard-2" | "standard-3" | "standard-4";
+type NamedInstanceType = "standard-1" | "standard-2" | "standard-3" | "standard-4";
+type InstanceType = NamedInstanceType | { vcpu: number; memoryMib: number; diskMb: number };
 type Prewarm = "auto" | "always" | "never";
 type PathSource = "workspace" | "env" | "tmp";
 type Sandbox = {
@@ -277,7 +278,7 @@ export type SessionRun = RunMetadata & {
   usage: {
     inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number;
     costUsd: number; costSource?: "openrouter" | "estimate"; vmMs: number; vmUsd?: number;
-    vmMsByInstanceType?: { [size in InstanceType]?: number }; activeMs?: number;
+    vmMsByInstanceType?: { [size in NamedInstanceType | `custom:${number}:${number}:${number}`]?: number }; activeMs?: number;
     webSearches?: number; webFetches?: number; webExtracts?: number; webScreenshots?: number; webSearchUsd?: number;
     browserSteps?: number; browserMs?: number; browserUsd?: number; environmentWaitMs?: number; vmBootMs?: number; byok?: boolean;
     vmCommitMs?: number; vmCommitPhasesMs?: Record<string, number>; reasoningRetries?: number; firstToolMs?: number;

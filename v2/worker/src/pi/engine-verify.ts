@@ -15,7 +15,7 @@ import { buildExecutionEnv, ENVIRONMENT_COMMAND_WAIT_MS } from "./engine-extensi
 import { pinLegacyModel } from "./engine-models.ts";
 import { accrueAgentTime, calculateVmCostUsd } from "./models.ts";
 import { nextBoundary } from "../lib/alarm-jobs.ts";
-import type { VmSize } from "../lib/vm-size.ts";
+import { vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { extractApiError } from "../types.ts";
 import {
   formatVerifyExecErrorMessage,
@@ -117,13 +117,14 @@ function commitVerificationResult(
     }
     if (vmBill && Number.isFinite(vmBill.billableMs) && vmBill.billableMs > 0) {
       const addedCost = calculateVmCostUsd(vmBill.billableMs, vmBill.size);
+      const key = vmSizeKey(vmBill.size);
       const usageCopy = {
         ...tracker.usage,
         vmMs: tracker.usage.vmMs + vmBill.billableMs,
         vmUsd: Number(((tracker.usage.vmUsd ?? 0) + addedCost).toFixed(8)),
         vmMsByInstanceType: {
           ...tracker.usage.vmMsByInstanceType,
-          [vmBill.size]: (tracker.usage.vmMsByInstanceType?.[vmBill.size] ?? 0) + vmBill.billableMs,
+          [key]: (tracker.usage.vmMsByInstanceType?.[key] ?? 0) + vmBill.billableMs,
         },
         costUsd: Number((tracker.usage.costUsd + addedCost).toFixed(8)),
       };

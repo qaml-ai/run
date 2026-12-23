@@ -18,7 +18,7 @@ no margin, at every size.
   | `standard-4` | 4 | 12 GiB | 20 GB | $0.0001114 | $0.401 |
 
   A size can be set alone (`sandbox: { instanceType: "standard-1" }`) or with an environment, and one environment
-  snapshot serves every size. Any other value is a `400 invalid_instance_type`. The upsert response and
+  snapshot serves every size. The native API also supports custom sizes (see `sandbox-custom-sizes.md`). Any other value is a `400 invalid_instance_type`. The upsert response and
   `GET /v2/agents/:key` always report the effective size as `sandbox.instanceType`. To keep the old size, set
   `standard-1`.
 - **When a change applies.** The size is fixed when a VM boots. The next command after a change, or after this
@@ -33,7 +33,7 @@ no margin, at every size.
 - **OpenAI Agents API.** `environment.container_size` now sizes the session's VM:
   - `small` runs on `standard-2`, `medium` on `standard-3`, and `large` on `standard-4`.
   - `small` stays on `standard-2` because OpenAI's `small` promises a full vCPU and `standard-1` has half of one.
-  - `large` has 12 GiB, 4 GiB less than OpenAI's, because 12 GiB is Cloudflare's per-instance maximum.
+  - `large` has 12 GiB, 4 GiB less than OpenAI's, to keep its existing price. Use a custom size on the native API for more memory.
   - An omitted size runs at camelRun's default `standard-2` and is reported as `null`, because OpenAI's default is
     `medium`.
   - The importer carries sizes over.

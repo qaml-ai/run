@@ -32,7 +32,7 @@ memory fork.
 | Fork disk vs fresh disk | equal | 11x slower cold reads until hydrated (~2–5 min), then equal | equal | 10x slower cold reads | — | — |
 | Independent / source untouched | yes / yes | yes / yes | yes / yes | n/a | yes | shared CPU, RAM, ports |
 | Survives stop + wake | only if snapshotted first (disk is lost on stop) | yes (stop 1.8 s, resume 5.2 s) | yes (reboot 3.0 s) | yes | yes | yes |
-| Max disk / size | 20 GB, 4 vCPU, 12 GiB | 51–251 GB, up to 16 vCPU | 25 GB default (resizable), pool CPU | 100 GB overlay | — | — |
+| Max disk / size | 40 GB, 8 vCPU, 24 GiB (custom, Dec 17 update) | 51–251 GB, up to 16 vCPU | 25 GB default (resizable), pool CPU | 100 GB overlay | — | — |
 | Running price, 4 vCPU class | ~$0.11/h idle, ~$0.40/h busy (active-CPU) | $0.036/h | $0.21/h standalone, or a share of a pool | ~$0.33/h busy | same as provider | 1/N of one machine |
 
 **Recommendation.** For the Workers pilot, the default should be Cloudflare
@@ -56,7 +56,7 @@ Cloudflare's weak points, measured:
 - A snapshot takes 30 s for a 1.7 GB workspace, and taking it again unchanged is no faster.
 - Restores have a tail: 1 of 10 of ours took 27.7 s, and 3 of about 60 in the standalone run took 22–63 s.
 - The disk is gone when the container stops, so every sleep needs a snapshot first.
-- 20 GB / 4 vCPU ceiling.
+- [Custom limits since Dec 17](https://developers.cloudflare.com/changelog/post/2026-12-17-double-default-instance-limits/) are 40 GB / 8 vCPU / 24 GiB. Measurements below used `standard-4`.
 - CPUs are slower than Boat's.
 - Snapshots and the `durable_object` policy are public beta.
 

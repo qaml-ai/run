@@ -36,7 +36,7 @@ No external AWS host, S3 bucket, DynamoDB table, or signing key is needed:
 `CAMELFS_BACKEND="cloudflare"` runs repo storage directly in `CamelfsLineageDO`
 SQLite + R2 (`CAMELFS_BUCKET`) and workspace shells in `CamelfsContainerDO`
 (`camelfsd/Dockerfile.cf-container` with RO Lazy FUSE + a writable layer on the container's disk + kernel
-`overlayfs`; the layer holds what is free of the instance's 8-20 GB disk, or a 512 MiB `tmpfs` where the disk
+`overlayfs`; the layer holds what is free of the instance's disk (8–20 GB named, 2–40 GB custom), or a 512 MiB `tmpfs` where the disk
 cannot be an overlay upper layer).
 
 Worker to container daemon (`camelfsd/cmd/camelfs-cf-containerd`), per VM: `POST /mount`,
@@ -61,6 +61,7 @@ a VM is only reaped when no command is running. After the last command, the defa
 60 seconds for new and unfunded accounts (`CAMELFS_VM_IDLE_TIMEOUT_S`) or 300 seconds for funded, staff
 and operator accounts (`CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S`). An agent can override the default with
 `sandbox.idleTimeoutSeconds` (60–540 seconds at the default size, less at larger sizes).
+For custom sizes the idle budget also bounds the funded default (159 seconds at 24 GiB and 40 GB).
 A bash agent's first command boots its VM: a cold boot, about 1 s on our side
 (`v2/docs/COLD_BOOT.md`). Booting is not billed VM time.
 

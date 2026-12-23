@@ -1,4 +1,4 @@
-import type { BuiltinSuite } from "@/lib/api";
+import type { BuiltinSuite, SandboxConfig } from "@/lib/api";
 import { FOLLOW_DEFAULT } from "@/lib/default-model";
 
 /**
@@ -21,6 +21,7 @@ export interface NewAgentBody {
   model?: string;
   instructions?: string;
   builtins?: BuiltinSuite[];
+  sandbox?: SandboxConfig;
   repoId?: string;
 }
 
@@ -32,7 +33,7 @@ export interface NewAgentBody {
  * A customized definition sends every field it shows, empty or not, because an omitted one takes the definition's
  * value: Account default is `camelrun/default` and cleared instructions are `""` (#1453).
  */
-export function newAgentBody({ definition, ownSetup, model, instructions, builtins, repoId }: {
+export function newAgentBody({ definition, ownSetup, model, instructions, builtins, sandbox, repoId }: {
   /** A definition's slug, or undefined to start blank. */
   definition?: string;
   /** False while a chosen definition is used as it is. */
@@ -40,6 +41,7 @@ export function newAgentBody({ definition, ownSetup, model, instructions, builti
   model: string;
   instructions: string;
   builtins: BuiltinSuite[];
+  sandbox?: SandboxConfig;
   /** An existing repository, or undefined for a new one made when it first saves a file. */
   repoId?: string;
 }): NewAgentBody {
@@ -49,6 +51,7 @@ export function newAgentBody({ definition, ownSetup, model, instructions, builti
     ...(ownSetup && model.trim() ? { model: model.trim() } : overrides ? { model: FOLLOW_DEFAULT } : {}),
     ...(ownSetup && (instructions.trim() || overrides) ? { instructions: instructions.trim() } : {}),
     ...(ownSetup ? { builtins } : {}),
+    ...(ownSetup && sandbox ? { sandbox } : {}),
     ...(repoId ? { repoId } : {}),
   };
 }
@@ -68,21 +71,24 @@ export interface AgentSnippets {
   python: string;
 }
 
-type Body = Record<string, string | boolean | readonly string[] | undefined>;
-
 /**
  * An object literal with one field per line, lists kept on the field's line: JSON for curl, a JS object for
  * TypeScript (plain keys unquoted), a dict for Python. JSON strings are also valid TypeScript and Python strings;
  * Python spells the booleans its own way.
  */
-function literal(body: Body, lang: "json" | "typescript" | "python") {
+function literal(body: NewAgentBody, lang: "json" | "typescript" | "python") {
   const entries = Object.entries(body).filter(([, value]) => value !== undefined);
   if (!entries.length) return "{}";
   const indent = lang === "python" ? "    " : "  ";
-  const value = (item: unknown): string =>
-    Array.isArray(item) ? `[${item.map(value).join(", ")}]`
-      : typeof item === "boolean" && lang === "python" ? (item ? "True" : "False")
-        : JSON.stringify(item);
+  const value = (item: unknown): string => {
+    if (Array.isArray(item)) return `[${item.map(value).join(", ")}]`;
+    if (item && typeof item === "object") {
+      return `{${Object.entries(item).map(([k, v]) => `${JSON.stringify(k)}: ${value(v)}`).join(", ")}}`;
+    }
+    if (item === null && lang === "python") return "None";
+    if (typeof item === "boolean" && lang === "python") return item ? "True" : "False";
+    return JSON.stringify(item);
+  };
   const key = (name: string) => (lang === "typescript" && /^[A-Za-z_$][\w$]*$/.test(name) ? name : JSON.stringify(name));
   const lines = entries.map(([name, item]) => `${indent}${key(name)}: ${value(item)}`);
   return `{\n${lines.join(",\n")}${lang === "json" ? "" : ","}\n}`;
@@ -122,15 +128,14 @@ const PY_HEAD = (url: string) => [
 /** `PUT /v2/agents/<name>` with New agent's body. Each prints the agent's ID, or the API's error. */
 export function createAgentSnippets(origin: string, name: string, body: NewAgentBody): AgentSnippets {
   const url = agentUrl(origin, name.trim() || NAME_PLACEHOLDER);
-  const fields = body as Body;
   return {
     curl: [
       ...curlHead(url),
-      `curl -sS -X PUT $AGENT -H "$AUTH" -H "$JSON" -d ${shellQuote(literal(fields, "json"))} | jq -r '.id // .error.message'`,
+      `curl -sS -X PUT $AGENT -H "$AUTH" -H "$JSON" -d ${shellQuote(literal(body, "json"))} | jq -r '.id // .error.message'`,
     ].join("\n"),
     typescript: [
       ...TS_HEAD(url),
-      `const body = ${literal(fields, "typescript")};`,
+      `const body = ${literal(body, "typescript")};`,
       "",
       'const res = await fetch(agent, { method: "PUT", headers, body: JSON.stringify(body) });',
       "const out = await res.json();",
@@ -138,7 +143,7 @@ export function createAgentSnippets(origin: string, name: string, body: NewAgent
     ].join("\n"),
     python: [
       ...PY_HEAD(url),
-      `body = ${literal(fields, "python")}`,
+      `body = ${literal(body, "python")}`,
       "",
       'req = urllib.request.Request(agent, json.dumps(body).encode(), headers, method="PUT")',
       "try:",

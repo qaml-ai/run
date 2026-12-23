@@ -475,7 +475,7 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
           clipUtf8(input.stripeWebhook.paymentIntentId, 255),
           clipUtf8(input.stripeWebhook.objectId, 255),
         ] : speed ? ["", "", "", ""] : []),
-        ...(speed ? [clipUtf8(input.vmBootSource || NO_VM_BOOT_SOURCE, 32), clipUtf8(runSandboxSize(input.vmMsByInstanceType), 32)] : []),
+        ...(speed ? [clipUtf8(input.vmBootSource || NO_VM_BOOT_SOURCE, 32), clipUtf8(runSandboxSize(input.vmMsByInstanceType), 40)] : []),
       ],
       doubles: [
         finite(input.durationMs),

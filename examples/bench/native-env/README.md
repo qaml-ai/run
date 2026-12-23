@@ -21,7 +21,9 @@ container. Here the task's environment is rebuilt as a camelRun **sandbox enviro
 ## What the adapter still does, and why
 
 - **Harbor task parsing:** `task.toml`, both Dockerfiles (agent image and verifier image) merged into one environment,
-  instance size, and `artifacts`.
+  instance size, and `artifacts`. The runner keeps the named size selected by CPU and memory by default.
+  Pass `--custom-size` to allow higher charges when a task requests more CPU, RAM or disk than that size.
+  The maximum is 8 vCPU, 24576 MiB of memory and 40000 MB of disk. Use `plan` to preview the selection.
 - **Two translate calls per Dockerfile.**
   - The first call, without a layout, finds the directories the Dockerfile works in and copies to.
   - The second call, with the layout, gets the steps.

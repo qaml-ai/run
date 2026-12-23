@@ -6,7 +6,7 @@ from typing import get_args
 import httpx
 import pytest
 
-from camelai_run import ApprovalPrompt
+from camelai_run import ApprovalPrompt, SandboxConfig
 from camelai_run.v3 import AsyncCamelRun, CamelRun, CamelRunError, SessionState
 from conftest import API_KEY, BASE_URL, json_response
 
@@ -36,6 +36,24 @@ def test_update_session_config(api):
         client = CamelRun(API_KEY, BASE_URL, http_client=http)
         client.update_session_config("help", instructions="Brief", mcp_servers=[], tools=[], builtin_tools=None)
         assert api.body(api.requests[-1]) == {"instructions": "Brief", "mcpServers": [], "tools": [], "builtinTools": None}
+        sandbox: SandboxConfig = {"instanceType": {"vcpu": 8, "memoryMib": 24576, "diskMb": 40000}}
+        client.update_session_config("help", sandbox=sandbox)
+        assert api.body(api.requests[-1]) == {"sandbox": sandbox}
+        client.update_session_config("help", sandbox=None)
+        assert api.body(api.requests[-1]) == {"sandbox": None}
+
+
+async def test_custom_sandbox_size(api):
+    sandbox: SandboxConfig = {"instanceType": {"vcpu": 0.0625, "memoryMib": 256, "diskMb": 2000}}
+    api.add("PATCH", "/v3/agents/help", json_response({"config": {"sandbox": sandbox}}))
+    api.add("POST", "/v3/sessions", json_response({"sandbox": sandbox}))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api.handler)) as http:
+        client = AsyncCamelRun(API_KEY, BASE_URL, http_client=http)
+        agent = await client.update_agent("help", sandbox=sandbox)
+        assert api.body(api.requests[-1]) == {"sandbox": sandbox}
+        session = await client.create_session(agent="help", sandbox=agent["config"]["sandbox"])
+        assert api.body(api.requests[-1]) == {"agent": "help", "sandbox": sandbox}
+        assert session["sandbox"] == sandbox
 
 
 def test_agent_secret_source(api):

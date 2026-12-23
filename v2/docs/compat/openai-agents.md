@@ -450,7 +450,7 @@ bare image.
 
 A session's (or a stored environment's) `environment.container_size` becomes the session agent's
 `sandbox.instanceType` (see `v2/docs/API_V2.md`), the Cloudflare Containers instance type its VM starts at. Each tier
-runs on the smallest size with at least the tier's vCPU:
+runs on the smallest supported named size with at least the tier's vCPU:
 
 | `container_size` | OpenAI | camelRun instance type | VM time per second |
 | --- | --- | --- | --- |
@@ -463,10 +463,12 @@ runs on the smallest size with at least the tier's vCPU:
   is not OpenAI's default tier, so the session reports `container_size: null` (OpenAI's type allows null "when unknown
   or outside the public tiers"). Ask for `medium` to get OpenAI's default of 2 vCPU.
 - **`small` stays on `standard-2`**, not `standard-1`: OpenAI's `small` promises 1 vCPU, and `standard-1` has half of
-  one. A tier never runs on less CPU than OpenAI gives it. `small` gets more memory than OpenAI's (Cloudflare has no
+  one. A tier never runs on less CPU than OpenAI gives it. `small` gets more memory than OpenAI's (the named sizes include no
   1 vCPU, 1 GiB type). `standard-1`, camelRun's cheaper option, has no OpenAI tier; choose it on the native API
   (`sandbox.instanceType`).
-- **`large` is 4 GiB short:** 12 GiB is Cloudflare's per-instance maximum.
+- **`large` keeps its existing price and 12 GiB of memory**, 4 GiB short of the OpenAI tier.
+  For 16 GiB use the native API with `sandbox.instanceType` set to
+  `{"vcpu":4,"memoryMib":16384,"diskMb":20000}`. Custom sizes go up to 8 vCPU, 24 GiB and 40 GB.
 - **Price.** VM time is billed at Cloudflare's own cost for the size, with no margin, as for every camelRun agent.
 - **Where sizes are off** (a local or self-hosted daemon, `CAMELFS_VM_SIZES` not `on`), a tier is a
   `400 unsupported_parameter` with `param: environment.container_size`; a session never runs at another size than

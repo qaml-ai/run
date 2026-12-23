@@ -11,7 +11,7 @@ agents and sessions. A simple path prefix replacement would target the wrong obj
 | `PUT /v2/definitions/help` | `POST /v3/agents` with `slug: "help"` to create. Use `PUT` to replace or `PATCH` to edit the agent. |
 | Copy a definition with its secrets | Pass `secretsFrom` on agent creation, replacement or update. See [Copy an agent with its secrets](README.md#copy-an-agent-with-its-secrets). |
 | `PUT /v2/agents/ticket-41` with `definition: "help"` | `POST /v3/sessions` with `{"key":"ticket-41","agent":"help"}` to create |
-| Edit a session's instructions, tools or MCP servers | `PATCH /v3/sessions/{session}/config`, `update_session_config` or `camelrun v3 sessions config <session>` |
+| Edit a session's sandbox, instructions, tools or MCP servers | `PATCH /v3/sessions/{session}/config`, `update_session_config` or `camelrun v3 sessions config <session>` |
 | `POST /v2/agents/ticket-41/runs` | `POST /v3/sessions/ticket-41/runs` or `/messages` |
 | Ensure an agent repo and write attachments with v2 | `POST /v3/sessions/ticket-41/files` or `upload_files` (32 MiB REST and repository JSON limits, 8 MiB MCP message limit). Pass the returned `files` to the run. |
 | `/v2/agents/{idOrKey}/workflows` and its subpaths | `/v3/sessions/{session}/workflows` with the same workflow IDs. Start, list, inspect, resume and cancel [workflows](README.md#workflows) here. V3 schedules can also target workflows. |

@@ -25,6 +25,12 @@ async def test_create_only_upsert(api: FakeAPI, aclient: AsyncCamelRun) -> None:
     assert api.body(update) == {"instructions": "second"}
 
 
+async def test_upsert_clears_sandbox_only_when_explicit(api: FakeAPI, aclient: AsyncCamelRun) -> None:
+    api.add("PUT", "/v2/agents/support", json_response(AGENT))
+    await aclient.agents.upsert("support", sandbox=None, repo_id=None)
+    assert api.body(api.requests[-1]) == {"sandbox": None}
+
+
 async def test_missing_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CAMELRUN_API_KEY", raising=False)
     with pytest.raises(CamelRunError) as info:

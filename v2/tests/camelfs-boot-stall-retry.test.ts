@@ -24,6 +24,7 @@ const never = () => new Promise<never>(() => {});
 
 /** A configurable container DO mock for readiness probe, protocol, port, and CA install tests. */
 function makeReadinessContainerDo(opts?: {
+  sizes?: boolean;
   exec?: (() => Promise<{ exitCode: Promise<number> }>) | null;
   fetch?: (url: string, init?: RequestInit) => Promise<Response>;
 }) {
@@ -42,12 +43,13 @@ function makeReadinessContainerDo(opts?: {
     async getAlarm() { return null; },
   };
   let destroyed = 0;
+  const instances: unknown[] = [];
   let execCalls = 0;
   const execFn = opts?.exec === undefined ? () => never() : opts.exec;
   const fetchFn = opts?.fetch ?? (async () => new Response("ok", { headers: { "X-Camelfs-Daemon-Protocol": String(DAEMON_PROTOCOL) } }));
   const container: Record<string, unknown> = {
     running: false,
-    start() { this.running = true; },
+    start(options: { instance: unknown }) { instances.push(options.instance); this.running = true; },
     monitor: () => never(),
     ...(execFn
       ? {
@@ -70,14 +72,41 @@ function makeReadinessContainerDo(opts?: {
     exports: { CamelfsBlobGateway: () => ({}), CamelfsEgressGateway: () => ({}) },
     waitUntil() {},
   };
-  const env = { CAMELFS_CONTAINER_DO: { idFromName: (name: string) => (name === vmId ? id : {}) } };
+  const env = {
+    CAMELFS_CONTAINER_DO: { idFromName: (name: string) => (name === vmId ? id : {}) },
+    CAMELFS_VM_SIZES: opts?.sizes ? "on" : undefined,
+  };
   const dobj = new CamelfsContainerDO(ctx as never, env as never);
   Object.assign(dobj as unknown as Record<string, number>, { readyTimeoutMs: 200, readyWaitSlackMs: 100 });
-  return { dobj, vmId, destroyed: () => destroyed, execCalls: () => execCalls, data };
+  return { dobj, vmId, instances, destroyed: () => destroyed, execCalls: () => execCalls, data };
 }
 
 const ok = <T>(value: T): PromiseSettledResult<T> => ({ status: "fulfilled", value });
 const no = (reason: unknown): PromiseSettledResult<never> => ({ status: "rejected", reason });
+
+describe("camelFS boot: Cloudflare instance options (V2-L91)", () => {
+  it("starts with the exact custom resources and refuses to resize a running VM", async () => {
+    const { dobj, vmId, instances } = makeReadinessContainerDo({ sizes: true });
+    const size = { vcpu: 8, memoryMib: 24576, diskMb: 40000 };
+    await assert.rejects(dobj.prestart(vmId, null, null, { ...size, diskMb: 40001 }),
+      (err: unknown) => err instanceof ApiError && err.code === "invalid_instance_type");
+    const started = await dobj.prestart(vmId, null, null, size);
+    assert.equal(started.sizeKey, "custom:8:24576:40000");
+    const same = await dobj.initializeLineage(vmId, null, null, { diskMb: 40000, memoryMib: 24576, vcpu: 8 });
+    assert.equal(same.sizeKey, started.sizeKey);
+    await assert.rejects(dobj.initializeLineage(vmId, null, null, { ...size, diskMb: 39999 }),
+      (err: unknown) => err instanceof ApiError && err.code === "vm_instance_type_changed");
+    assert.deepEqual(instances, [size]);
+  });
+
+  it("keeps unconfigured and named boots on the same instances", async () => {
+    for (const size of [null, "standard-4"] as const) {
+      const { dobj, vmId, instances } = makeReadinessContainerDo({ sizes: true });
+      await dobj.prestart(vmId, null, null, size);
+      assert.deepEqual(instances, [size ?? "standard-2"]);
+    }
+  });
+});
 
 describe("camelFS boot: the daemon's start token is rotated", () => {
   // The start token is in the container's start environment, readable inside the container where the platform keeps it

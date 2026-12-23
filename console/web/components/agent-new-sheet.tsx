@@ -6,6 +6,7 @@ import { ErrorAlert } from "@/components/common";
 import { Disclosure } from "@/components/disclosure";
 import { InfoTip } from "@/components/info-tip";
 import { ModelCombobox } from "@/components/model-combobox";
+import { SandboxSize } from "@/components/sandbox-size";
 import { useSheetGuard } from "@/components/sheet-guard";
 import { ToolPicker } from "@/components/tool-picker";
 import { Button } from "@/components/ui/button";
@@ -20,6 +21,7 @@ import {
 } from "@/lib/api";
 import { Link, navigate } from "@/lib/router";
 import { useAccountDefault } from "@/lib/default-model";
+import { parseSize, sizeSummary, type SizeDraft } from "@/lib/sandbox-size";
 import { DEFAULT_TOOLS } from "@/lib/tools";
 import { cn, sameItems } from "@/lib/utils";
 
@@ -95,6 +97,7 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
   const [model, setModel] = useState("");
   const [instructions, setInstructions] = useState("");
   const [builtins, setBuiltins] = useState<BuiltinSuite[]>(DEFAULT_TOOLS);
+  const [sizeDraft, setSizeDraft] = useState<SizeDraft>();
   const [repoId, setRepoId] = useState(NONE);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -112,13 +115,16 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
   const listed = name ? agents?.find(agent => agent.key === name || agent.id === name) : undefined;
   const conflict = listed ? { name, id: listed.id } : taken?.name === name ? taken : undefined;
 
+  const chosen = definition === NONE ? undefined : definitions.data?.definitions.find(def => def.slug === definition);
+  const sandbox = chosen?.config.sandbox;
+  const size = parseSize(sandbox, sizeDraft);
   // Anything typed or picked is an edit.
-  const edited = definition !== NONE || !!model.trim() || !!instructions.trim() || !sameItems(builtins, DEFAULT_TOOLS) || repoId !== NONE;
+  const edited = definition !== NONE || !!model.trim() || !!instructions.trim() || !sameItems(builtins, DEFAULT_TOOLS)
+    || repoId !== NONE || !!size.edit || size.invalid;
   const dirty = !!name || edited;
   useEffect(() => onState({ dirty, busy }), [dirty, busy]);
   useEffect(() => () => onState(IDLE), []);
 
-  const chosen = definition === NONE ? undefined : definitions.data?.definitions.find(def => def.slug === definition);
   // With a definition, the agent takes its model, instructions and tools unless you customize them here.
   const ownSetup = definition === NONE || customize;
   // What Create agent sends, and what "Create from code" shows.
@@ -128,10 +134,12 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
     model,
     instructions,
     builtins,
+    sandbox: size.edit && { ...sandbox, ...size.edit },
     repoId: repoId === NONE ? undefined : repoId,
   });
 
   function pickDefinition(slug: string) {
+    setSizeDraft(undefined);
     setDefinition(slug);
     setCustomize(false);
     if (slug === NONE) {
@@ -155,7 +163,7 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
       setMissingName(true);
       return;
     }
-    if (conflict) return;
+    if (conflict || size.invalid) return;
     setBusy(true);
     setError(undefined);
     try {
@@ -238,6 +246,7 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
             <div className="bg-card flex items-start justify-between gap-3 border px-3 py-2.5">
               <div className="min-w-0">
                 <p className="text-[13px]/5">{words.uses}</p>
+                {sandbox?.instanceType && <p className="text-muted-foreground text-[13px]/5">{sizeSummary(sandbox.instanceType)}</p>}
                 <p className="text-muted-foreground text-[13px]/5 break-words">
                   {chosen?.config.model ? <span className="font-mono text-xs">{chosen.config.model}</span> : "Account default"}
                   {" · "}
@@ -262,7 +271,7 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
           {definition !== NONE && customize && (
             <p className="text-muted-foreground text-[13px]/5">
               {words.customized}{" "}
-              <button type="button" className="text-foreground cursor-pointer font-medium underline underline-offset-4" onClick={() => setCustomize(false)}>
+              <button type="button" className="text-foreground cursor-pointer font-medium underline underline-offset-4" onClick={() => pickDefinition(definition)}>
                 {words.asIs}
               </button>
             </p>
@@ -295,6 +304,7 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
               <span className="text-[13px]/5 font-medium">Tools</span>
               <ToolPicker value={builtins} onChange={setBuiltins} />
             </div>
+            <SandboxSize saved={sandbox} draft={sizeDraft} onChange={setSizeDraft} />
           </>
         )}
 
@@ -320,6 +330,8 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
           {/* The request is a PUT, which replaces a taken name's setup: it shows only for a name that's free. */}
           {!name ? (
             <p className="text-muted-foreground text-[13px]/5">{words.noName}</p>
+          ) : size.invalid ? (
+            <p className="text-muted-foreground text-[13px]/5">Finish choosing a sandbox size to see the request.</p>
           ) : conflict ? (
             <p className="text-muted-foreground text-[13px]/5">
               This request would replace {conflict.name}'s setup, so it shows once the name is free.
@@ -335,7 +347,7 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
       <SheetFooter>
         {/* Creating can't be cancelled: the agent may already exist when it answers. */}
         <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>Cancel</Button>
-        <Button type="submit" disabled={busy || !!conflict} className={cn(busy && "cursor-progress")}>
+        <Button type="submit" disabled={busy || !!conflict || size.invalid} className={cn(busy && "cursor-progress")}>
           {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}
           {words.create}
         </Button>

@@ -117,14 +117,14 @@ export const sharedAgentConfigFields = {
 };
 
 export const definitionUpsertFields = {
-  slug: z.string().min(1).max(80).describe("Definition slug"),
+  slug: z.string().min(1).max(80),
   ifNoneMatch: ifNoneMatchField,
   secretsFrom: z.string().min(1).max(80).optional().describe("Copy redacted secrets from slug"),
   ...sharedAgentConfigFields,
 };
 
 export const agentUpsertFields = {
-  key: z.string().min(1).max(80).describe("Agent key"),
+  key: z.string().min(1).max(80),
   definition: z.string().optional().describe("Definition slug"),
   ifNoneMatch: ifNoneMatchField,
   ...sharedAgentConfigFields,
@@ -134,8 +134,8 @@ export const agentUpsertFields = {
 export const startAgentFields = {
   traceparent: traceparentField,
   actor: z.string().min(1).max(200).optional().describe("End-user actor ID (tenant API keys only)"),
-  key: z.string().min(1).max(80).describe("Agent key"),
-  message: z.string().min(1).describe("First prompt"),
+  key: z.string().min(1).max(80),
+  message: z.string().min(1),
   definition: z.string().optional().describe("Definition slug"),
   ifNoneMatch: ifNoneMatchField,
   wait: z.boolean().optional().describe(`Wait (max ${MAX_WAIT_SECONDS} s)`),
@@ -153,7 +153,7 @@ export const configureAgentFields = {
   expectedSpendLimitUsd: z.number().min(0).optional().describe("CAS spendLimitUsd"),
 };
 
-export const listAgentsOrderField = z.enum(["id", "recent"]).optional().describe("Order: recent or id");
+export const listAgentsOrderField = z.enum(["id", "recent"]).optional();
 
 export const mcpCustomToolRuntimeSchema = z.object({
   name: z.string().min(1),

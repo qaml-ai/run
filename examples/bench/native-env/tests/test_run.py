@@ -19,6 +19,35 @@ from camelrun_native import bridge as B  # noqa: E402
 from camelrun_native import run as R  # noqa: E402
 
 
+class TestSize(unittest.TestCase):
+    def test_survey_classifies_custom_maxima_and_excess(self):
+        from scripts.survey import classify
+
+        row = dict(gpus=0, cpus=8, memory_mb=24576, storage_mb=40000, base="debian:trixie",
+                   family="debian", privileged=False, devices=False, caps=[], sidecars=[], mm_conda=False,
+                   unsupported=[], system_writes=[], build_from_source=[], copy_mb=0, py_mismatch=None,
+                   rk_worker=False, py_redirect=False, internet_off=False, verifier_net=[], sol_apt=False)
+        self.assertEqual(classify(row), ("A", []))
+        for field in ("cpus", "memory_mb", "storage_mb"):
+            bucket, reasons = classify({**row, field: row[field] + 1})
+            self.assertEqual(bucket, "C")
+            self.assertEqual(len(reasons), 1)
+
+    def test_larger_sizes_require_opt_in(self):
+        self.assertEqual(B.pick_size(1, 2048), ("standard-2", None))
+        self.assertEqual(B.pick_size(4, 12288, 20000, custom=True), ("standard-4", None))
+        name, note = B.pick_size(8, 24576, 40000)
+        self.assertEqual(name, "standard-4")
+        self.assertIn("--custom-size", note)
+        self.assertEqual(B.pick_size(8, 24576, 40000, custom=True),
+                         ({"vcpu": 8, "memoryMib": 24576, "diskMb": 40000}, None))
+        self.assertEqual(B.pick_size(1, 2048, 20001, custom=True),
+                         ({"vcpu": 1, "memoryMib": 6144, "diskMb": 20001}, None))
+        for resources in [(9, 2048, 12000), (2, 24577, 12000), (2, 2048, 40001)]:
+            with self.assertRaisesRegex(ValueError, "maximum"):
+                B.pick_size(*resources, custom=True)
+
+
 class TestAgentKey(unittest.TestCase):
     def test_same_second_same_task_keys_differ_and_fit_limits(self):
         fixed_now = 1_765_300_000.42

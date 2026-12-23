@@ -124,7 +124,7 @@ output "support_agent_token" {
 ### Read-Only
 
 - `agent_token` (String, Sensitive) The agent's scoped token (`agt_tok_...`): runs, reads and answers inputs on this agent only. Returned when the provider's key may receive it (scopes `agent:run`, `agent:read`, `agent:input`).
-- `effective_instance_type` (String) The instance type the agent's VMs start at (the deployment's default when `sandbox.instance_type` is unset).
+- `effective_instance_type` (String) The VM size in use, either a named size or `custom:<vcpu>:<memoryMib>:<diskMb>`.
 - `effective_model` (String) The concrete model the agent runs on now (`model` may be `camelrun/default`).
 - `id` (String) The agent's id (`agt_...`).
 
@@ -219,11 +219,22 @@ Optional:
 
 Optional:
 
+- `custom_instance_type` (Attributes) Custom Cloudflare Container size. Conflicts with `instance_type`. Larger sizes cost more per second of command execution. (see [below for nested schema](#nestedatt--sandbox--custom_instance_type))
 - `env` (Map of String) Environment variables for the build and every command. Not secret: the API returns them on read.
 - `files` (Attributes List) Files placed in the build's scratch workspace for the setup commands (not kept). (see [below for nested schema](#nestedatt--sandbox--files))
-- `instance_type` (String) `standard-1`, `standard-2` (the default), `standard-3` or `standard-4`.
+- `instance_type` (String) `standard-1`, `standard-2` (hosted default), `standard-3` or `standard-4`.
 - `packages` (Attributes) Packages per manager (`system` is Debian trixie, installed as root at build time only). (see [below for nested schema](#nestedatt--sandbox--packages))
 - `setup` (Attributes List) Setup commands, run in order with `bash -e` as the sandbox user. (see [below for nested schema](#nestedatt--sandbox--setup))
+
+<a id="nestedatt--sandbox--custom_instance_type"></a>
+### Nested Schema for `sandbox.custom_instance_type`
+
+Required:
+
+- `disk_mb` (Number) Disk space in MB (2000 to 40000), including the image.
+- `memory_mib` (Number) Memory in MiB (256 to 24576).
+- `vcpu` (Number) CPU capacity in vCPU (0.0625 to 8).
+
 
 <a id="nestedatt--sandbox--files"></a>
 ### Nested Schema for `sandbox.files`

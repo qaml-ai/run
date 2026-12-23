@@ -4,9 +4,13 @@ import (
 	"maps"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
+	"github.com/hashicorp/terraform-plugin-framework-validators/float64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/objectvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -249,7 +253,35 @@ func configAttributes(kind configKind) map[string]schema.Attribute {
 				"once and snapshotted. Replaced as a whole. Environments need the Cloudflare Containers backend.",
 			Optional: true, Computed: computed,
 			Attributes: map[string]schema.Attribute{
-				"instance_type": leafString("`standard-1`, `standard-2` (the default), `standard-3` or `standard-4`.", stringvalidator.OneOf(instanceTypes...)),
+				// Both selectors are optional only. A switch must clear the old choice, even if the plan
+				// keeps computed defaults for other sandbox attributes.
+				"instance_type": schema.StringAttribute{
+					MarkdownDescription: "`standard-1`, `standard-2` (hosted default), `standard-3` or `standard-4`.",
+					Optional:            true,
+					Validators:          []validator.String{stringvalidator.OneOf(instanceTypes...)},
+				},
+				"custom_instance_type": schema.SingleNestedAttribute{
+					MarkdownDescription: "Custom Cloudflare Container size. Conflicts with `instance_type`. Larger sizes cost more per second of command execution.",
+					Optional:            true,
+					Validators:          []validator.Object{objectvalidator.ConflictsWith(path.MatchRoot("sandbox").AtName("instance_type"))},
+					Attributes: map[string]schema.Attribute{
+						"vcpu": schema.Float64Attribute{
+							MarkdownDescription: "CPU capacity in vCPU (0.0625 to 8).",
+							Required:            true,
+							Validators:          []validator.Float64{float64validator.Between(0.0625, 8)},
+						},
+						"memory_mib": schema.Int64Attribute{
+							MarkdownDescription: "Memory in MiB (256 to 24576).",
+							Required:            true,
+							Validators:          []validator.Int64{int64validator.Between(256, 24576)},
+						},
+						"disk_mb": schema.Int64Attribute{
+							MarkdownDescription: "Disk space in MB (2000 to 40000), including the image.",
+							Required:            true,
+							Validators:          []validator.Int64{int64validator.Between(2000, 40000)},
+						},
+					},
+				},
 				"packages": schema.SingleNestedAttribute{
 					MarkdownDescription: "Packages per manager (`system` is Debian trixie, installed as root at build time only).",
 					Optional:            true, Computed: true,
@@ -335,6 +367,10 @@ func configToAPI(vals values, names []string) map[string]any {
 			body["mcpServers"] = x
 		case "sandbox":
 			m := x.(map[string]any)
+			if custom, ok := m["customInstanceType"]; ok {
+				m["instanceType"] = custom
+				delete(m, "customInstanceType")
+			}
 			if setup, ok := m["setup"].([]any); ok {
 				for i, s := range setup {
 					cmd := s.(map[string]any)
@@ -396,6 +432,10 @@ func normalizeAPIConfig(in map[string]any) map[string]any {
 	}
 	if sb, ok := api["sandbox"].(map[string]any); ok {
 		c := maps.Clone(sb)
+		if custom, ok := c["instanceType"].(map[string]any); ok {
+			c["customInstanceType"] = custom
+			delete(c, "instanceType")
+		}
 		if setup, ok := c["setup"].([]any); ok {
 			norm := make([]any, 0, len(setup))
 			for _, s := range setup {

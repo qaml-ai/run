@@ -8,9 +8,9 @@ run through node); this script adds task.toml, docker-compose and test-script fa
 
 Buckets
   A  maps onto a camelRun sandbox environment: Debian/Ubuntu/python/node base, system packages, pip/npm, files,
-     resources within the largest instance (standard-4: 4 vCPU, 12 GiB), no sidecars, no GPU.
+     resources within the largest instance (custom: 8 vCPU, 24 GiB, 40 GB), no sidecars, no GPU.
   B  needs work that is not a core feature today (named in the reasons): sidecar services, build steps that write
-     system directories, an image whose software has no Debian package, data over the workspace's 512 MiB layer, a
+     system directories, an image whose software has no Debian package, a
      different Python than trixie's, conda.
   C  cannot work today (named): GPU, Docker/VM/device needs, ptrace across containers, another distro (rpm),
      resources over the largest instance, a desktop/VNC sidecar.
@@ -25,10 +25,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-import yaml
-
-SB_MAX = {"cpus": 4, "memory_mb": 12 * 1024, "storage_mb": 20 * 1024}  # standard-4
-WORKSPACE_LAYER_MB = 512  # the workspace's writable tmpfs (vm-size.ts)
+SB_MAX = {"cpus": 8, "memory_mb": 24 * 1024, "storage_mb": 40000}
 FILES_LIMIT = 768 * 1024  # sandbox.files, base64 bytes (sandbox-env.ts MAX_BUILD_FILES_BYTES)
 TRIXIE_PYTHON = "3.13"
 
@@ -49,6 +46,7 @@ def compose_facts(path: Path) -> dict:
     out = {"services": [], "sidecars": [], "privileged": False, "caps": [], "devices": False, "netmode": False, "shm": False}
     if not path.exists():
         return out
+    import yaml
     doc = yaml.safe_load(path.read_text()) or {}
     svcs = doc.get("services") or {}
     out["services"] = sorted(svcs)
@@ -83,11 +81,11 @@ def classify(row: dict) -> tuple[str, list[str]]:
     if row["family"] == "other":
         b.append(f"base image {row['base']} is not a plain distro/language image")
     if row["cpus"] > SB_MAX["cpus"]:
-        c.append(f"{row['cpus']} CPUs > 4 (standard-4)")
+        c.append(f"{row['cpus']} CPUs > 8")
     if row["memory_mb"] > SB_MAX["memory_mb"]:
-        c.append(f"{row['memory_mb']} MB memory > 12 GiB (standard-4)")
+        c.append(f"{row['memory_mb']} MiB memory > 24 GiB")
     if row["storage_mb"] > SB_MAX["storage_mb"]:
-        c.append(f"{row['storage_mb']} MB disk > 20 GB (standard-4)")
+        c.append(f"{row['storage_mb']} MB disk > 40 GB")
     if row["privileged"] or row["devices"]:
         c.append("privileged/devices in compose")
     if "SYS_PTRACE" in row["caps"]:
@@ -104,7 +102,7 @@ def classify(row: dict) -> tuple[str, list[str]]:
     if row["build_from_source"]:
         b.append("builds from source: " + ",".join(row["build_from_source"]) + " (installs to /usr/local need root; build into /opt/camelrun/env instead)")
     if row["copy_mb"] * 1.34 * 1e6 > FILES_LIMIT:
-        n.append(f"{row['copy_mb']:.1f} MB of COPY'd files (> sandbox.files 768 KiB): written into the repository (workspace lower layer, not the 512 MiB writable layer)")
+        n.append(f"{row['copy_mb']:.1f} MB of COPY'd files (> sandbox.files 768 KiB): written into the repository (workspace lower layer)")
     if row["copy_mb"] > 150:
         b.append(f"{row['copy_mb']:.0f} MB of COPY'd data: needs a repo upload path measured for size")
     if "playwright" in row["base"]:
@@ -188,10 +186,10 @@ def main() -> None:
         w.writerows(flat)
     counts = {k: sum(1 for r in rows if r["bucket"] == k) for k in "ABC"}
     lines = [f"# Terminal-Bench 4.1: what maps onto a camelRun sandbox ({len(rows)} tasks)", "", f"**A {counts['A']}** (maps cleanly) · **B {counts['B']}** (needs work) · **C {counts['C']}** (cannot today)", "",
-             "| task | bucket | base | cpu/mem GB/disk GB | reasons |", "|---|---|---|---|---|"]
+             "| task | bucket | base | cpu/mem GiB/disk GB | reasons |", "|---|---|---|---|---|"]
     for r in sorted(rows, key=lambda r: (r["bucket"], r["task"])):
         why = "; ".join(r["reasons"]).replace("|", "/")
-        lines.append(f"| {r['task']} | {r['bucket']} | {r['base']} | {r['cpus']}/{r['memory_mb']/1024:g}/{r['storage_mb']/1024:g} | {why[:600]} |")
+        lines.append(f"| {r['task']} | {r['bucket']} | {r['base']} | {r['cpus']}/{r['memory_mb']/1024:g}/{r['storage_mb']/1000:g} | {why[:600]} |")
     (out_dir / "survey.md").write_text("\n".join(lines) + "\n")
     print(counts)
 

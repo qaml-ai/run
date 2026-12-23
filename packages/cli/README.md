@@ -22,6 +22,21 @@ The default model is `azure/gpt-6-luna` (`agents upsert` without `--model` uses 
 Output is JSON when stdout is not a terminal (or with `--json`; `stream --json` prints one event per line, then
 `{"type":"run","run":…}`). Exit code 2 means the run waits on a person; 3 means a task is still running.
 
+## Sandbox size
+
+Use `--sandbox` on `agents upsert`, v3 agent creation, update and replacement, and v3 `sessions create` or `sessions config`.
+Choose `standard-1` through `standard-4`, `null` for the deployment default (hosted `standard-2`), or a custom size.
+
+```sh
+camelrun agents upsert builder --sandbox '{"instanceType":"standard-4"}'
+camelrun v3 sessions create --key compile --sandbox '{"instanceType":{"vcpu":8,"memoryMib":24576,"diskMb":40000}}'
+camelrun v3 sessions config compile --sandbox null   # clear the environment and restore the default size
+```
+
+Custom sizes require 0.0625–8 vCPU, 256–24576 MiB memory and 2000–40000 MB disk.
+Memory and disk take whole numbers. Larger sizes cost more per second of command execution.
+The sandbox is replaced as a whole, so include any other sandbox settings you want to keep.
+
 ## OpenTelemetry
 
 Use an admin API key to send traces to a public HTTPS collector. The endpoint

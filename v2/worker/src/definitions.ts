@@ -10,13 +10,13 @@ import {
   normalizeCredentialAttachments,
   recordAudit,
 } from "./credentials/native.ts";
-import { normalizeDelegateConfig } from "./lib/agent-policy.ts";
+import { normalizeDelegateConfig, splitSandboxInput } from "./lib/agent-policy.ts";
 import { assertToolLists } from "./lib/agent-tool-lists.ts";
 import { refuseGitHubRepos } from "./lib/github-repos.ts";
 import { languageInput } from "./lib/language.ts";
 import { redactV3Agent, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
 import { normalizeRunVerify } from "./lib/run-verify.ts";
-import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
+import { normalizeVmIdleTimeout } from "./lib/vm-idle.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import { assertRootUsersSupported, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
 import { normalizeWebProviders } from "./types.ts";
@@ -100,9 +100,11 @@ export async function upsertDefinitionFor(
     if (missing) throw new ApiError(404, "credential_not_found", `Credential '${missing}' not found`);
     keys.forEach((k, i) => credentialIds.set(k, found[i]!.id));
   }
-  if (config.sandbox !== undefined && config.sandbox !== null && typeof config.sandbox === "object" && !Array.isArray(config.sandbox)) {
-    const rawPrewarm = (config.sandbox as Record<string, unknown>).prewarm;
-    if (rawPrewarm !== undefined) normalizeVmPrewarm(rawPrewarm);
+  if (config.sandbox != null) {
+    // Keep explicit sizes (including the current default) as written. A delegate can inherit its
+    // parent's size, so validate a size-dependent idle limit here only when a size is specified.
+    const { instanceType, idleTimeoutSeconds } = splitSandboxInput(config.sandbox);
+    if (instanceType) normalizeVmIdleTimeout(idleTimeoutSeconds, instanceType);
   }
   const restored = await restoreDefinitionForWrite(source, slug, config, opts.secretsFrom);
   const saved = opts.v3

@@ -46,7 +46,8 @@ TASK_DIRS = ["/app", "/logs", "/tests", "/solution", "/results", "/output", "/ta
 ALWAYS = {"/app", "/logs", "/tests", "/solution"}
 # Top-level directories sandbox.layout refuses (API_V2.md sandbox.layout), and /opt (only its subdirectories map).
 NO_LAYOUT = re.compile(r"^/(bin|boot|dev|etc|home|lib\w*|proc|root|run|sbin|sys|tmp|usr|var|workspace|mnt|nix|snap|opt|srv|media)$")
-SIZES = [("standard-1", 0.5, 4096), ("standard-2", 1, 6144), ("standard-3", 2, 8192), ("standard-4", 4, 12288)]
+SIZES = [("standard-1", 0.5, 4096, 8000), ("standard-2", 1, 6144, 12000),
+         ("standard-3", 2, 8192, 16000), ("standard-4", 4, 12288, 20000)]
 AGENT_VENV_ROOT = "/opt/cr-usr-local"
 AGENT_VENV = f"{AGENT_VENV_ROOT}/venv"         # the agent image's global python (python:<v> base): a venv on that version
 VERIFIER_VENV_ROOT = "/opt/cr-verifier-local"
@@ -148,11 +149,19 @@ def collect_files(src: Path) -> list[tuple[str, Path]]:
     return [(str(f.relative_to(src)), f) for f in sorted(src.rglob("*")) if f.is_file()]
 
 
-def pick_size(cpus: float, memory_mb: int) -> tuple[str, str | None]:
-    for name, vcpu, mem in SIZES:
-        if vcpu >= cpus and mem >= memory_mb:
-            return name, None
-    return "standard-4", f"task wants {cpus} CPU / {memory_mb} MB; the largest instance is 4 vCPU / 12 GiB"
+def pick_size(cpus: float, memory_mb: int, storage_mb: int = 0, *, custom: bool = False) -> tuple[str | dict, str | None]:
+    # Preserve the benchmark's existing CPU/RAM-based price unless explicitly allowed to provision more.
+    name, vcpu, mem, disk = next((s for s in SIZES if s[1] >= cpus and s[2] >= memory_mb), SIZES[-1])
+    if cpus <= vcpu and memory_mb <= mem and storage_mb <= disk:
+        return name, None
+    if cpus > 8 or memory_mb > 24576 or storage_mb > 40000:
+        reason = "task exceeds the custom maximum of 8 vCPU / 24 GiB / 40 GB"
+        if custom:
+            raise ValueError(reason)
+        return name, reason
+    if not custom:
+        return name, f"task exceeds {name}; pass --custom-size to request more resources at additional cost"
+    return {"vcpu": max(cpus, vcpu), "memoryMib": max(memory_mb, mem), "diskMb": max(storage_mb, disk)}, None
 
 
 def _shell_words(s: str) -> list[str]:
@@ -840,7 +849,7 @@ class Plan:
     workdir: str
     notes: list[str] = field(default_factory=list)
     unsupported: list[str] = field(default_factory=list)
-    instance: str = "standard-2"
+    instance: str | dict = "standard-2"
     instruction: str = ""
     verifier_timeout: int = 600
     verifier_env: dict = field(default_factory=dict)
@@ -868,7 +877,7 @@ class Plan:
     translate_s: float = 0.0
 
 
-def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool = True) -> Plan:
+def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool = True, custom_size: bool = False) -> Plan:
     t_start = time.time()
     cfg = tomllib.loads((task_dir / "task.toml").read_text())
     envc = cfg.get("environment", {})
@@ -885,7 +894,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         plan.verifier_tests = []
         plan.artifacts = [a if isinstance(a, str) else a.get("source", "") for a in cfg.get("artifacts", [])]
         plan.artifact_excludes = {a["source"]: list(a.get("exclude", [])) for a in cfg.get("artifacts", []) if isinstance(a, dict) and a.get("exclude")}
-    plan.instance, warn = pick_size(envc.get("cpus", 1), envc.get("memory_mb", 2048))
+    plan.instance, warn = pick_size(envc.get("cpus", 1), envc.get("memory_mb", 2048),
+                                  envc.get("storage_mb", 0), custom=custom_size)
     if warn:
         plan.notes.append(warn)
 

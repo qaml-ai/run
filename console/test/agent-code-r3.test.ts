@@ -77,7 +77,10 @@ describe("agentUrl", () => {
   });
 });
 
-const tricky: NewAgentBody = { definition: "support-agent", model: "openai/gpt-5", instructions: "Don't say \"maybe\".\nUse $HOME and `ticks`.", builtins: ["files", "web_fetch"], repoId: "repo_1" };
+const tricky: NewAgentBody = {
+  definition: "support-agent", model: "openai/gpt-5", instructions: "Don't say \"maybe\".\nUse $HOME and `ticks`.", builtins: ["files", "web_fetch"], repoId: "repo_1",
+  sandbox: { instanceType: { vcpu: 8, memoryMib: 24576, diskMb: 40000 }, idleTimeoutSeconds: null, dockerfileStrict: false, dockerfile: "FROM debian" },
+};
 
 function noCommentLines(code: AgentSnippets) {
   // Pasted into zsh, a "# …" line prints "command not found".

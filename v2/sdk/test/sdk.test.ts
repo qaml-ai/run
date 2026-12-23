@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { after, before, describe, it } from "node:test";
-import { CamelRun, CamelRunError, verifyWebhook, type AgentEvent } from "../src/index.ts";
+import { CamelRun, CamelRunError, verifyWebhook, type AgentEvent, type SandboxInstanceType } from "../src/index.ts";
 import { startStub, type StubServer } from "./stub-server.mjs";
 
 function sign(body: string, secret: string, t = Math.floor(Date.now() / 1000)) {
@@ -24,6 +24,18 @@ describe("@camelai/run against the v2 API stub", () => {
     const again = await client.agents.upsert("smoke", { instructions: "Be brief." });
     assert.equal(again.id, first.id);
     assert.equal(again.created, false);
+  });
+
+  it("sends named, custom and default sandbox sizes on agents and definitions", async () => {
+    const sizes: (SandboxInstanceType | null)[] = ["standard-4", { vcpu: 8, memoryMib: 24576, diskMb: 40000 }, null];
+    for (const instanceType of sizes) {
+      const config = { sandbox: { instanceType } };
+      await client.agents.upsert("sandbox", config);
+      assert.deepEqual(stub.requests.at(-1)?.body?.sandbox, config.sandbox);
+      const definition = await client.definitions.upsert("sandbox", config);
+      assert.deepEqual(definition.config.sandbox?.instanceType, instanceType);
+      assert.deepEqual(stub.requests.at(-1)?.body?.sandbox, config.sandbox);
+    }
   });
 
   for (const [resource, code] of [["agents", "agent_exists"], ["definitions", "definition_exists"]] as const) {

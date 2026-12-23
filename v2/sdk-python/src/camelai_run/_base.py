@@ -76,7 +76,8 @@ def agent_body(config: Optional[Union[AgentConfig, Mapping[str, Any]]], options:
     body: Dict[str, Any] = dict(config or {})
     for name, value in options.items():
         body[camel(name)] = value
-    return compact(body)
+    # A null sandbox clears the environment and VM size. Omitting it preserves the saved settings.
+    return {k: v for k, v in body.items() if v is not None or k == "sandbox"}
 
 
 def trace_headers(traceparent: Optional[str]) -> Dict[str, str]:

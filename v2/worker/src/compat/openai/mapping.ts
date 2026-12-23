@@ -725,10 +725,10 @@ export function historyStoreIdsFromTools(tools: readonly Json[]): string[] {
 }
 
 /**
- * OpenAI's hosted-container tiers as camelRun instance types (lib/vm-size.ts): the smallest Cloudflare size with at
+ * OpenAI's hosted-container tiers as camelRun instance types (lib/vm-size.ts): the smallest supported named size with at
  * least the tier's vCPU. small (OpenAI: 1 vCPU, 1 GB) runs on standard-2 (1 vCPU, 6 GiB); medium (2 vCPU, 4 GB) on
- * standard-3 (2 vCPU, 8 GiB); large (4 vCPU, 16 GB) on standard-4 (4 vCPU, 12 GiB), 4 GiB short of OpenAI's: 12 GiB
- * is Cloudflare's per-instance maximum.
+ * standard-3 (2 vCPU, 8 GiB); large (4 vCPU, 16 GB) on standard-4 (4 vCPU, 12 GiB), 4 GiB short of OpenAI's. Keep the existing
+ * price for large. Custom sizes require an explicit sandbox.instanceType on the native API.
  */
 export const OPENAI_CONTAINER_INSTANCE_TYPES: Record<"small" | "medium" | "large", VmSize> = {
   small: "standard-2",

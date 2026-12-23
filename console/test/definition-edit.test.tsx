@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { renderDefinitionSheet } from "./definition-sheet";
 
@@ -51,6 +52,21 @@ it("saves edited instructions alongside the unshown fields from the fresh defini
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(requests.map(request => request.method)).toEqual(["GET", "PUT"]);
   expect(JSON.parse(String(requests[1].body))).toEqual({ ...listed.config, ...unshown, instructions: "Updated" });
+});
+
+it("merges a new sandbox size into the latest agent environment", async () => {
+  const sandbox = { prewarm: "never", idleTimeoutSeconds: 90, packages: { pip: ["requests"] } };
+  const requests = await editDefinition(json({ ...fresh, config: { ...fresh.config, sandbox } }));
+  await userEvent.click(await screen.findByLabelText("Sandbox size"));
+  await userEvent.click(await screen.findByRole("option", { name: "Custom" }));
+  fireEvent.change(screen.getByLabelText("vCPU"), { target: { value: "5.5" } });
+  fireEvent.change(screen.getByLabelText("Memory (MiB)"), { target: { value: "20480" } });
+  fireEvent.change(screen.getByLabelText("Disk (MB)"), { target: { value: "32000" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(JSON.parse(String(requests[1].body)).sandbox).toEqual({
+    ...sandbox, instanceType: { vcpu: 5.5, memoryMib: 20480, diskMb: 32000 },
+  });
 });
 
 it("omits cleared fields and keeps the migration marker when saving without a model", async () => {

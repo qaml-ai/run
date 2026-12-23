@@ -848,7 +848,7 @@
       "feature": "workspaces",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "on: an agent's sandbox.instanceType (standard-1 to standard-4; OpenAI container_size maps onto it) starts its workspace at that Cloudflare instance type, billed at Cloudflare's cost for it. Needs Cloudflare Containers; otherwise a size other than CAMELFS_CONTAINER_INSTANCE is 501 instance_type_unsupported"
+      "note": "Enable per-agent sandbox.instanceType on Cloudflare Containers. Select standard-1 to standard-4 or custom resources up to 8 vCPU, 24 GiB and 40 GB. Command time is billed at the selected size. OpenAI container_size maps to named sizes. Without support, a size other than CAMELFS_CONTAINER_INSTANCE returns 501 instance_type_unsupported"
     },
     {
       "name": "CAMELFS_VM_IDLE_TIMEOUT_S",
@@ -872,7 +872,7 @@
       "feature": "workspaces",
       "default": "300",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "Idle seconds before a workspace that ran a command is stopped, for accounts no VM quota counts (funded, staff, operator); new and unfunded accounts keep CAMELFS_VM_IDLE_TIMEOUT_S. Never below it, at most 540"
+      "note": "Idle seconds before a workspace that ran a command is stopped, for accounts no VM quota counts (funded, staff, operator); new and unfunded accounts keep CAMELFS_VM_IDLE_TIMEOUT_S. Never below it, at most 540. Custom sizes also apply the idle cost budget (159 seconds at 24 GiB and 40 GB)"
     },
     {
       "name": "CAMELFS_PREWARM",

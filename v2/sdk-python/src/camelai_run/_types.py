@@ -113,6 +113,35 @@ class McpServerConfig(TypedDict, total=False):
     deferred: bool
 
 
+class CustomSandboxInstanceType(TypedDict):
+    """0.0625–8 vCPU, 256–24576 MiB memory, 2000–40000 MB disk. The image must fit on disk."""
+
+    vcpu: float
+    memoryMib: int
+    diskMb: int
+
+
+SandboxInstanceType = Union[Literal["standard-1", "standard-2", "standard-3", "standard-4"], CustomSandboxInstanceType]
+
+
+class SandboxConfig(TypedDict, total=False):
+    """An agent's sandbox settings. Use instanceType=None for the deployment default."""
+
+    instanceType: Optional[SandboxInstanceType]
+    idleTimeoutSeconds: Optional[int]
+    prewarm: Optional[Literal["auto", "always", "never"]]
+    packages: JSONObject
+    setup: List[Union[str, JSONObject]]
+    env: Dict[str, str]
+    files: List[JSONObject]
+    services: List[JSONObject]
+    layout: JSONObject
+    dockerfile: str
+    buildContext: Dict[str, str]
+    dockerfileStrict: bool
+    dockerfileUnmapped: List[JSONObject]
+
+
 class AgentConfig(TypedDict, total=False):
     """The body of ``PUT /v2/agents/:key`` (camelCase, as on the wire)."""
 
@@ -137,8 +166,7 @@ class AgentConfig(TypedDict, total=False):
     browser: Optional[JSONObject]
     search: Optional[JSONObject]
     language: Optional[str]
-    # The sandbox environment: packages, setup, env, files, layout, dockerfile (see API_V2.md), and instanceType.
-    sandbox: Optional[JSONObject]
+    sandbox: Optional[SandboxConfig]
     # The default verify step of the agent's runs: a command or {command, timeoutSeconds?, env?, cwd?}.
     verify: Union[str, JSONObject, None]
 
@@ -152,6 +180,7 @@ class AgentSummary(_AgentSummaryRequired, total=False):
     """An agent as ``PUT``/``GET /v2/agents/...`` and ``GET /v2/agents`` return it."""
 
     verify: "RunVerifySpec"
+    sandbox: SandboxConfig
     agentToken: str
     repoId: Optional[str]
     lineage: Optional[str]
@@ -185,6 +214,8 @@ class RunUsage(TypedDict, total=False):
     cacheWriteTokens: int
     costUsd: float
     vmMs: int
+    vmUsd: float
+    vmMsByInstanceType: Dict[str, int]  # Named size or custom:<vcpu>:<memoryMib>:<diskMb>.
     agentMs: int
     webSearches: int
     webSearchUsd: float

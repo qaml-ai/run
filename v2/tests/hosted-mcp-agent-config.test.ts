@@ -452,8 +452,10 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     assert.ok(modifiedChars <= 21_407, `modified tools/list entries grew beyond baseline 21407: ${modifiedChars}`);
 
     for (const name of ["upsert_definition", "upsert_agent", "configure_agent", "start_agent"]) {
-      const field = tools.find(tool => tool.name === name)!.inputSchema.properties.builtinTools;
-      assert.match(field.description, /camelrun\.decide and camelrun\.extract/, name);
+      const { builtinTools, sandbox } = tools.find(tool => tool.name === name)!.inputSchema.properties;
+      assert.match(builtinTools.description, /camelrun\.decide and camelrun\.extract/, name);
+      const size = sandbox.anyOf.find((s: any) => s.type === "object").properties.instanceType;
+      assert.match(size.description, /standard-1.*4.*vcpu 0\.0625–8.*memoryMib int 256–24576.*diskMb int 2000–40000/, name);
     }
     const cfgProps = tools.find((tool) => tool.name === "configure_agent")!.inputSchema.properties;
     assert.ok(cfgProps.githubRepos && cfgProps.sandbox && cfgProps.network, "configure_agent has coding fields");
