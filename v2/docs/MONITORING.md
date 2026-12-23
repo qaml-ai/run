@@ -147,7 +147,8 @@ as the canary tenant, through the same routes a customer calls:
   one `POST /v2/decisions`;
 - the first tick of each hour, also: a `web_search` agent run that must answer with a result URL, a `bash` agent run
   that must echo a nonce, and a Managed Agents session turn through `/anthropic/v1` (agent `camelrun-canary` on
-  `claude-haiku-5-5`, session deleted afterwards). Agent runs use `azure/gpt-6-luna` and `spendLimitUsd: 0.05`.
+  `claude-haiku-5-5`, session deleted afterwards). Search and bash each create a fresh agent on
+  `azure/gpt-6-luna` with `spendLimitUsd: 0.05` per run and delete it after verification, even on failure.
 
 Each check writes a `canary_check` row to `camelrun_runs_prod` (`blob3` = `canary:<check>`, `blob5` = completed or
 failed, `blob7` = error code, `blob8` = message, `double1` = ms, `double6` = USD). A tick with any failure sends one
@@ -405,7 +406,7 @@ to first command (the agent's PUT to the start of its first tool call), `double1
 `vmBootMs`, `double15` `firstTokenMs`, and `blob15`/`blob16` the boot source and size. The agent is deleted afterwards.
 The fresh-agent check verifies the first model tool in assistant history. Timing ends at that top-level
 tool's start, before any nested calls. The hourly bash check accepts any successful attempt in the current
-run and reads the newest history page of its reused agent. Both checks match tool results by run and call ID.
+run and reads the newest history page. Both checks match tool results by run and call ID.
 Bash must return the exact nonce, directly or in a completed, successful nested call inside successful
 codemode. Codemode alone runs separately from the workspace VM. The final answer may format the nonce.
 The fresh-agent check also requires the VM boot source and first-tool timing.

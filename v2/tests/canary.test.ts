@@ -43,12 +43,15 @@ function worker(fail: Record<string, () => Response> = {}) {
     const url = new URL(request.url);
     const body = request.method === "GET" || request.method === "DELETE" ? null : await request.json() as Record<string, unknown>;
     requests.push({ method: request.method, path: url.pathname, body, auth: request.headers.get("authorization") });
-    const route = `${request.method} ${url.pathname}`;
+    const route = `${request.method} ${url.pathname}`.replace(/(canary-(?:web-search|bash))-a[0-9a-f]{12}(?=\/|$)/, "$1");
     const failing = fail[route] ?? (body?.model ? fail[`${route} ${String(body.model)}`] : undefined);
     if (failing) return failing();
     if (route === "POST /v2/runs") return Response.json({ status: "completed", text: "OK", usage: { costUsd: 0.0001 } });
     if (route === "POST /v2/decisions") return Response.json({ choice: "billing", costUsd: 0.00005 });
-    if (request.method === "PUT" && url.pathname.startsWith("/v2/agents/")) return Response.json({ id: "agt_1", created: false });
+    if (request.method === "PUT" && url.pathname.startsWith("/v2/agents/")) {
+      assert.equal(request.headers.get("If-None-Match"), "*");
+      return Response.json({ id: "agt_1", created: true });
+    }
     if (route === "POST /v2/agents/canary-web-search/runs") {
       return Response.json({ status: "completed", text: "https://developers.cloudflare.com/workers/", toolCalls: [{ name: "web_search", ok: true }], usage: { costUsd: 0.006 } });
     }
@@ -72,7 +75,7 @@ function worker(fail: Record<string, () => Response> = {}) {
         usage: { costUsd: 0.004, firstToolMs: 4_000, firstTokenMs: 900, vmBootMs: 2_500, vmBootSource: "image", vmMsByInstanceType: { "standard-2": 300 } },
       });
     }
-    if (request.method === "DELETE" && url.pathname.startsWith("/v2/agents/canary-first-command-")) return Response.json({ deleted: true });
+    if (request.method === "DELETE" && url.pathname.startsWith("/v2/agents/canary-")) return Response.json({ deleted: true });
     if (route === "GET /anthropic/v1/environments") return Response.json({ data: [{ id: "env_1", name: "camelrun-canary" }] });
     if (route === "GET /anthropic/v1/agents") return Response.json({ data: [] });
     if (route === "POST /anthropic/v1/agents") return Response.json({ id: "agent_1", name: "camelrun-canary" });
@@ -111,16 +114,51 @@ test("the first tick of each hour adds web_search, bash and a Managed Agents tur
   const results = await canary.runCanary(env, w.call, ON_THE_HOUR);
   const by = Object.fromEntries(results.map((r) => [r.check, r]));
   assert.ok(by.web_search?.ok && by.bash?.ok && by.managed_agents?.ok, JSON.stringify(results));
-  const put = w.requests.find((r) => r.method === "PUT" && r.path === "/v2/agents/canary-bash")!;
+  const put = w.requests.find((r) => r.method === "PUT" && r.path.startsWith("/v2/agents/canary-bash-"))!;
   assert.deepEqual(put.body!.builtins, ["bash"]);
   assert.ok(w.requests.some((r) => r.path === `${put.path}/history`));
   assert.equal(put.body!.model, canary.CANARY_AGENT_MODEL);
-  const run = w.requests.find((r) => r.path === "/v2/agents/canary-bash/runs")!;
+  const run = w.requests.find((r) => r.path === `${put.path}/runs`)!;
   assert.equal(run.body!.wait, true);
   assert.ok(Number(run.body!.spendLimitUsd) <= 0.05);
   assert.deepEqual(w.requests.find((r) => r.method === "POST" && r.path === "/anthropic/v1/agents")!.body!.model, canary.CANARY_CLAUDE_MODEL);
   assert.ok(!w.requests.some((r) => r.method === "POST" && r.path === "/anthropic/v1/environments"), "the environment is reused");
   assert.ok(w.requests.some((r) => r.method === "DELETE" && r.path === "/anthropic/v1/sessions/sesn_1"), "the session is cleaned up");
+});
+
+test("hourly tool checks use a fresh agent each hour and delete it after verification", async () => {
+  const { env } = harness();
+  const w = worker();
+  for (const tick of [ON_THE_HOUR, ON_THE_HOUR + 3_600_000]) {
+    const results = await canary.runCanary(env, w.call, tick);
+    assert.ok(results.every(r => r.ok), JSON.stringify(results));
+  }
+  for (const tool of ["web_search", "bash"]) {
+    const puts = w.requests.filter(r => r.method === "PUT" && Array.isArray(r.body?.builtins) && r.body.builtins[0] === tool);
+    assert.equal(puts.length, 2);
+    assert.notEqual(puts[0]!.path, puts[1]!.path, tool);
+    for (const { path } of puts) {
+      const requests = w.requests.filter(r => r.path === path || r.path.startsWith(path + "/"));
+      assert.deepEqual(requests.map(r => r.method + r.path.slice(path.length)),
+        tool === "bash" ? ["PUT", "POST/runs", "GET/history", "DELETE"] : ["PUT", "POST/runs", "DELETE"]);
+      assert.equal(requests[1]!.body!.spendLimitUsd, 0.05);
+      assert.equal(requests[1]!.body!.maxSteps, 4);
+    }
+  }
+});
+
+test("a failed run is cleaned up, but a conflicting agent is never run or deleted", async () => {
+  const { env } = harness();
+  const w = worker({
+    "PUT /v2/agents/canary-bash": () => Response.json({ error: { code: "agent_exists" } }, { status: 412 }),
+    "POST /v2/agents/canary-web-search/runs": () => Response.json({ error: { code: "run_failed" } }, { status: 503 }),
+  });
+  const results = await canary.runCanary(env, w.call, ON_THE_HOUR);
+  assert.equal(results.find(r => r.check === "bash")?.code, "agent_exists");
+  assert.equal(results.find(r => r.check === "web_search")?.code, "run_failed");
+  const methods = (prefix: string) => w.requests.filter(r => r.path.startsWith(`/v2/agents/${prefix}-`)).map(r => r.method);
+  assert.deepEqual(methods("canary-bash"), ["PUT"]);
+  assert.deepEqual(methods("canary-web-search"), ["PUT", "POST", "DELETE"]);
 });
 
 test("a failing check is recorded with its code and sends one ops.canary_failed alert to the ops tenant", async () => {
@@ -352,7 +390,7 @@ for (const [scenario, code] of [
     const nested = { id: "inner", name: "bash", ok: scenario !== "failed nested bash" };
     const call = async (request: Request) => {
       const { pathname, search } = new URL(request.url);
-      if (!pathname.startsWith(hourly ? "/v2/agents/canary-bash/" : "/v2/agents/canary-first-command-")) return w.call(request);
+      if (!pathname.startsWith(hourly ? "/v2/agents/canary-bash-" : "/v2/agents/canary-first-command-")) return w.call(request);
       if (pathname.endsWith("/history")) {
         assert.equal(search, hourly ? "?before=latest" : "");
         if (++reads === 1 && scenario === "history unavailable") {
