@@ -30,6 +30,7 @@ const RETIRED_CATALOG_IDS = [
   "anthropic/claude-sonnet-4-0",
   "anthropic/claude-sonnet-4-5",
   "anthropic/claude-sonnet-4-5-20250929",
+  "openai/gpt-5-nano",
 ];
 
 const PLATFORM_ENV = { ANTHROPIC_API_KEY: "k", OPENAI_API_KEY: "k", OPENROUTER_API_KEY: "k" } as never;
@@ -64,6 +65,14 @@ test("the retirement marker: Haiku 3.5 and the other Claude API retirements, eac
   // Other providers keep their own schedules: Bedrock's and OpenRouter's Claude ids are not marked.
   assert.equal(modelRetirement("openrouter/anthropic/claude-sonnet-4.5"), undefined);
   assert.equal(modelRetirement("amazon-bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0"), undefined);
+  // OpenAI shut GPT-5 nano down on 2026-12-11 (404 "has been deprecated"); Azure serves it until 2027-02-09.
+  for (const id of ["openai/gpt-5-nano", "openai/gpt-5-nano-2025-08-07"]) {
+    assert.deepEqual([modelRetirement(id)?.retiredOn, modelRetirement(id)?.replacement, modelRetirement(id)?.retiredBy],
+      ["2026-12-11", "openai/gpt-6-luna", "OpenAI"], id);
+  }
+  assert.equal(retirementOf("gpt-5-nano")?.id, "openai/gpt-5-nano", "a bare OpenAI id resolves to openai/");
+  assert.equal(modelRetirement("azure/gpt-5-nano"), undefined);
+  assert.equal(modelRetirement("openai/gpt-6-luna"), undefined);
   // Every replacement is a catalogued model that is not itself retired.
   for (const r of PROVIDER_RETIRED_MODELS) {
     assert.ok(lookupCatalogModel(r.replacement), `${r.id}: replacement ${r.replacement} is catalogued`);

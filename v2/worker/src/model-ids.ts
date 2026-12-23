@@ -165,6 +165,11 @@ export const PROVIDER_RETIRED_MODELS: readonly ModelRetirement[] = [
   ...["claude-sonnet-4-5", "claude-sonnet-4-5-20250929"].map((modelId) => ({
     id: `anthropic/${modelId}`, name: "Claude Sonnet 4.5", retiredOn: "2026-11-30", replacement: "anthropic/claude-sonnet-5-5", retiredBy: "Anthropic",
   })),
+  // OpenAI's API only (deprecations page): it answers 404 "The model gpt-5-nano has been deprecated". Azure keeps
+  // serving gpt-5-nano until 2027-02-09 on its own schedule, so azure/gpt-5-nano is not marked.
+  ...["gpt-5-nano", "gpt-5-nano-2025-08-07"].map((modelId) => ({
+    id: `openai/${modelId}`, name: "GPT-5 nano", retiredOn: "2026-12-11", replacement: "openai/gpt-6-luna", retiredBy: "OpenAI",
+  })),
 ];
 
 const RETIRED_BY_ID = new Map(PROVIDER_RETIRED_MODELS.map((r) => [r.id.toLowerCase(), r]));
