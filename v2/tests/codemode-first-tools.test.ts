@@ -251,6 +251,7 @@ describe("codemode-first unit invariants", () => {
     assert.equal(mcp?.isError, true);
     assert.equal(mcp.structuredOutput, undefined);
     assert.match(mcp.output[0]!.text, /exceeds the SQLite replay limit/);
+    assert.match(mcp.output[0]!.text, /2,000,000 bytes.*smaller pages/);
   });
 
   it("checkWorkerConfig rejects API Worker configs that bind AGENT_DO without CODEMODE_SANDBOX", () => {
@@ -298,6 +299,26 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       const raw = Buffer.concat(chunks).toString("utf8");
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
 
+      const replyWithMcpLimit = (id: string | number | undefined, mode?: string) => {
+        if (mode === "oversize" || mode === "replay") {
+          const size = mode === "oversize" ? 4 * 1024 * 1024 : 2_000_000;
+          const result = { content: [{ type: "text", text: "x".repeat(size) }] };
+          const body = JSON.stringify({ jsonrpc: "2.0", id, result });
+          // Exercise the Content-Length check and the streaming byte counter separately.
+          if (url.pathname === "/runtime-mcp") res.setHeader("content-length", Buffer.byteLength(body));
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(body);
+          return true;
+        }
+        const message = mode === "bounded" ? (url.pathname === "/runtime-mcp" ? "Error: " : "") + "The MCP server must answer with a bounded CallToolResult"
+          : mode === "bounded-json" ? "Error: Tool must return a bounded JSON value"
+          : mode === "unrelated" ? "Query failed" : undefined;
+        if (!message) return false;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message } }));
+        return true;
+      };
+
       if (url.pathname === "/mcp" || url.pathname === "/streamable-mcp") {
         const rpc = JSON.parse(raw || "{}") as {
           id?: number | string;
@@ -327,7 +348,9 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
         }
         if (rpc.method === "tools/call") {
           mcpCalls.push({ name: String(rpc.params?.name), arguments: rpc.params?.arguments });
-          if ((rpc.params?.arguments as { id?: string })?.id === "denied") {
+          const id = (rpc.params?.arguments as { id?: string })?.id;
+          if (replyWithMcpLimit(rpc.id, id)) return;
+          if (id === "denied") {
             return reply({ isError: true, content: [{ type: "text", text: '{"error":"denied"}' }] });
           }
           return reply({ content: [{ type: "text", text: JSON.stringify({ record: rpc.params?.arguments, status: "active" }) }] });
@@ -411,6 +434,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
           });
           if (toolName === "connections_query") {
             const { connection } = rpc.params?.arguments as { connection: string };
+            if (replyWithMcpLimit(rpc.id, connection)) return;
             return reply({ isError: connection === "denied", content: connection.split("\n").map(text => ({ type: "text", text })) });
           }
           if (toolName === "delete_app") {
@@ -950,6 +974,40 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     const blocks = modelBodies[before + 1]!.messages!.at(-1)!.content as { content: string }[];
     const expected = ["object", "abc", true, "abc", [1, 2], 0, false, null, "plain text", "false"];
     assert.ok(blocks[0]!.content.includes(JSON.stringify(expected)), blocks[0]!.content);
+  });
+
+  it("explains remote and camelRun output limits inside codemode for signed and Streamable HTTP MCP", async () => {
+    const agent = await putAgent("mcp-output-limits", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"],
+      mcpServers: [
+        { name: "camel", url: `${fakeUrl}/runtime-mcp`, auth: { type: "runtime" } },
+        { name: "crm", url: `${fakeUrl}/streamable-mcp` },
+      ],
+      toolIdentity: { subject: "user_1" },
+    });
+    const before = modelBodies.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        const errors = [];
+        for (const call of [connection => tools.camel__connections_query({connection}), id => tools.crm__lookup({id})]) {
+          for (const mode of ["bounded", "bounded-json", "unrelated", "oversize", "replay"]) {
+            errors.push(await call(mode).then(() => "unexpected success", e => String(e)));
+          }
+        }
+        return errors.join("\\n");
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Check MCP errors")).status, "completed");
+    const blocks = modelBodies[before + 1]!.messages!.at(-1)!.content as { content: string }[];
+    const output = blocks[0]!.content;
+    assert.match(output, /MCP error \(-32603\): Error: The MCP server must answer with a bounded CallToolResult/);
+    assert.equal(output.match(/bounded CallToolResult.*1,048,576.*malformed.*smaller pages.*file/g)?.length, 2, output);
+    assert.equal(output.match(/bounded JSON value.*1,048,576.*smaller pages.*file/g)?.length, 2, output);
+    assert.equal(output.match(/Query failed/g)?.length, 2, output);
+    assert.doesNotMatch(output, /Query failed.*smaller pages/);
+    assert.equal(output.match(/4,194,304 bytes.*smaller pages.*file/g)?.length, 2, output);
+    assert.equal(output.match(/SQLite replay limit.*2,000,000 bytes.*smaller pages.*file/g)?.length, 2, output);
   });
 
   it("parses complete nested MCP JSON beyond the model's 50 KiB output limit across an approval", async () => {

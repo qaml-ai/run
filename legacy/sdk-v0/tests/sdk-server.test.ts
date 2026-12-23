@@ -67,6 +67,42 @@ test("serveTools answers each call as the user the runtime's token names, and re
   assert.equal((await handler(new Request(APP))).status, 405);
 });
 
+test("serveTools accepts a 1 MiB CallToolResult and explains an extra UTF-8 byte", async () => {
+  const rt = await testRuntime();
+  const result = { content: [{ type: "text", text: "雪" }] };
+  result.content[0].text += "a".repeat(1_048_576 - Buffer.byteLength(JSON.stringify(result)));
+  const handler = serveTools({ listTools: () => [], callTool: async () => result }, rt.options);
+  const call = () => rt.callTool(handler, APP, "report", {}, {});
+  assert.deepEqual(await call(), result);
+  result.content[0].text += "a";
+  await assert.rejects(call(), /CallToolResult.*1048577 bytes.*limit 1048576 bytes.*page.*file/);
+});
+
+test("serveTools distinguishes malformed CallToolResult from a size error and permits input_required", async () => {
+  const rt = await testRuntime();
+  const handler = serveTools({
+    listTools: () => [],
+    callTool: async name => name === "ask" ? { resultType: "input_required" } : { content: "invalid" } as never,
+  }, rt.options);
+  assert.deepEqual(await rt.callTool(handler, APP, "ask", {}, {}), { resultType: "input_required" });
+  const request = await rt.request(APP, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "malformed" } });
+  const { error } = await (await handler(request)).json() as { error: { code: number; message: string } };
+  assert.equal(error.code, -32603);
+  assert.match(error.message, /CallToolResult.*content array.*input_required/);
+  assert.doesNotMatch(error.message, /bytes|limit|too large/);
+});
+
+test("serveTools explains oversized tool JSON and oversized MCP results after wrapping", async () => {
+  const rt = await testRuntime();
+  const handler = serveTools({
+    raw: tool({ description: "Raw", input: schema.Object({}), execute: () => "x".repeat(1_048_575) }),
+    // Object results appear both as JSON text and in structuredContent.
+    wrapped: tool({ description: "Wrapped", input: schema.Object({}), execute: () => ({ data: "x".repeat(524_288) }) }),
+  }, rt.options);
+  await assert.rejects(rt.callTool(handler, APP, "raw", {}, {}), /Tool result.*1048577 bytes.*limit 1048576 bytes.*page.*file/);
+  await assert.rejects(rt.callTool(handler, APP, "wrapped", {}, {}), /CallToolResult.*limit 1048576 bytes.*page.*file/);
+});
+
 test("runtimeAuth gives MCP SDK servers the same identity; verifyRuntimeToken checks tokens directly", async () => {
   const rt = await testRuntime();
   const request = await rt.request(APP, {}, { subject: "alice", context: { team: "acme" } });

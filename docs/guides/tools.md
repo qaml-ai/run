@@ -394,6 +394,13 @@ or without the `mcp__` prefix. You can also use `tools.mcp.call(name, args)` or
 Some MCP tools wait for user input or approval. When codemode says a tool is direct-only,
 call it by its full name as a top-level tool outside the script.
 
+If an MCP tool returns too much data, request fewer fields or a smaller page. If the tool can write
+files, have it save the full output and return a path. Slicing the result in the script happens too late.
+The `@camelai/run` 0.23.x server helper checks the tool's JSON and the complete `CallToolResult`
+against a 1,048,576-byte limit. Other servers may set different limits. camelRun accepts MCP response
+bodies up to 4,194,304 bytes. Nested results must also fit in 2,000,000 bytes of JSON for replay,
+including metadata and escaping.
+
 For connection lookups, codemode also recognizes `list_connections` and `connections_list`,
 or `find_connections` and `connections_find`. Exact names win. If `tools.camel__list_connections` is missing,
 codemode tries `tools.camel__connections_list` on the same server first. It falls back to

@@ -198,6 +198,18 @@ export function toolContext(params: Record<string, any>, fallbackId: string, sig
   };
 }
 
+// V2-L90: check both the tool's JSON and the full MCP result, which can include
+// the same data twice as text and structuredContent.
+const TOOL_RESULT_BYTES = 1024 * 1024;
+function serializeToolResult(value: unknown, label: string): string {
+  const json = JSON.stringify(value);
+  const bytes = byteLength(json);
+  if (bytes > TOOL_RESULT_BYTES) {
+    throw new Error(`${label} is too large (${bytes} bytes of UTF-8 JSON, limit ${TOOL_RESULT_BYTES} bytes). Request a smaller page or write the output to a file and return its path.`);
+  }
+  return json;
+}
+
 /**
  * Answer one MCP JSON-RPC request as a tool server: initialize, ping, tools/list and tools/call.
  * Both an attached server (answering over the agent's connection) and `serveTools` (over HTTP) use it.
@@ -216,7 +228,10 @@ export async function answerMcp(
   if (message.method !== "tools/call") return { error: { code: -32601, message: `Unknown method ${message.method}` } };
   try {
     const result = await server.callTool(String(params.name), isRecord(params.arguments) ? params.arguments : {}, context(params));
-    if (!isRecord(result) || (!Array.isArray(result.content) && result.resultType !== "input_required") || byteLength(JSON.stringify(result)) > 1024 * 1024) throw new Error("The MCP server must answer with a bounded CallToolResult");
+    if (!isRecord(result) || (!Array.isArray(result.content) && result.resultType !== "input_required")) {
+      throw new Error('Invalid MCP CallToolResult. Return a content array or set resultType to "input_required".');
+    }
+    serializeToolResult(result, "MCP CallToolResult");
     return { result };
   } catch (error) {
     return { error: { code: -32603, message: String(error).slice(0, 2048) } };
@@ -273,9 +288,9 @@ export function toolServer(tools: Tools): ToolServer {
       }
       // A tool that returns nothing did its work: the model hears null, not a failure it would retry.
       if (result === undefined) result = null;
-      if (byteLength(JSON.stringify(result)) > 1024 * 1024) throw new Error("Tool must return a bounded JSON value");
+      const json = serializeToolResult(result, "Tool result");
       if (definition.resultFormat === "content" || (isRecord(result) && (result as Record<symbol, unknown>)[SPAWN])) return result as CallToolResult;
-      return { content: [{ type: "text", text: JSON.stringify(result) }], ...(isRecord(result) ? { structuredContent: result } : {}) };
+      return { content: [{ type: "text", text: json }], ...(isRecord(result) ? { structuredContent: result } : {}) };
     },
   };
 }

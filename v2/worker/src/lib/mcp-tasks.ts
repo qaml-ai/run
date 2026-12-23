@@ -142,12 +142,26 @@ export class McpHttpStatusError extends Error {
   }
 }
 
+const MCP_OUTPUT_GUIDANCE = "Request fewer fields or smaller pages, or have the tool write the output to a file and return its path.";
+
+// V2-L90: Older @camelai/run servers use the same JSON-RPC error for malformed and oversized results.
+// Preserve the server's diagnostic. Other servers can have different limits.
+export function mcpErrorMessage(code: number, message: string): string {
+  if (code !== -32603) return message;
+  const reason = message.replace(/^Error: /, "");
+  if (reason !== "The MCP server must answer with a bounded CallToolResult" && reason !== "Tool must return a bounded JSON value") {
+    return message;
+  }
+  const shape = reason.endsWith("CallToolResult") ? " A malformed CallToolResult can also cause this error." : "";
+  return `${message}. The remote tool output may be too large. @camelai/run 0.23.x serveTools limits each JSON result to 1,048,576 UTF-8 bytes.${shape} ${MCP_OUTPUT_GUIDANCE}`;
+}
+
 export class McpJsonRpcError extends Error {
   readonly code: number;
   readonly data?: unknown;
 
   constructor(code: number, message: string, data?: unknown) {
-    super(`MCP error (${code}): ${message}`);
+    super(`MCP error (${code}): ${mcpErrorMessage(code, message)}`);
     this.name = "McpJsonRpcError";
     this.code = code;
     this.data = data;
@@ -258,7 +272,8 @@ export function createSafeMcpFetch(
         token,
       },
     );
-    return boundResponseBody(res, maxBytes, token);
+    return boundResponseBody(res, maxBytes, token, limit =>
+      `MCP response body exceeds camelRun's limit of ${limit.toLocaleString("en-US")} bytes. ${MCP_OUTPUT_GUIDANCE}`);
   };
 }
 

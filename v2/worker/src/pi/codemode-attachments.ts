@@ -26,6 +26,7 @@ export const CODEMODE_MAX_TIMEOUT_MS = 15 * 60_000;
 export const CODEMODE_ATTACHMENT_TTL_MS = 30 * 24 * 60 * 60_000;
 export const CODEMODE_MAX_ATTACHED_IMAGES = 10;
 export const MAX_NESTED_OUTPUT_CHARS = 256 * 1024;
+const MAX_NESTED_REPLAY_BYTES = 2_000_000;
 
 type Block = NonNullable<ToolExecutionResult["output"]>[number];
 type ImageBlock = Extract<Block, { type: "image" }>;
@@ -414,12 +415,15 @@ function nestedTextResult(result: ToolExecutionResult, mcp: boolean): ToolExecut
   // V2-L63: Pi stores MCP values directly. Apply the same replay guard to them.
   // Pi writes NestedCallDoc as one JSON row. Leave room in the 2 MiB DO SQLite row
   // for the revision envelope and count JSON escaping as well as UTF-8.
-  if (Buffer.byteLength(JSON.stringify({ details, structuredOutput, diagnostics: result.diagnostics, usage: result.usage })) > 2_000_000) {
+  if (Buffer.byteLength(JSON.stringify({ details, structuredOutput, diagnostics: result.diagnostics, usage: result.usage })) > MAX_NESTED_REPLAY_BYTES) {
     return {
       ...result,
       structuredOutput: undefined,
       isError: true,
-      output: [{ type: "text", text: "Tool succeeded but its result exceeds the SQLite replay limit. Request fewer fields or smaller pages." }],
+      output: [{
+        type: "text",
+        text: `Tool succeeded but its result exceeds the SQLite replay limit of ${MAX_NESTED_REPLAY_BYTES.toLocaleString("en-US")} bytes of serialized JSON. Request fewer fields or smaller pages, or have the tool write the output to a file and return its path.`,
+      }],
     };
   }
   return { ...result, output: [], details };

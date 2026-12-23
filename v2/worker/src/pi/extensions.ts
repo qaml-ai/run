@@ -45,6 +45,7 @@ import {
 } from "./bounded-compaction.ts";
 import {
   McpClient,
+  McpError,
   normalizeMcpInputSchema,
   StreamableHttpTransport,
   toLlmContent,
@@ -74,6 +75,7 @@ import type { McpCredentialsDropped } from "../lib/mcp-redirect.ts";
 import {
   createSafeMcpFetch,
   hasServerTasksCapability,
+  mcpErrorMessage,
   parseMcpText,
   parseToolTaskSupport,
   probeMcpServerCapabilities,
@@ -1927,6 +1929,9 @@ async function discoverStandardMcpTools(
                 );
               }
               return structuredToolResult({ content: toLlmContent(result) }, Boolean(result.isError));
+            } catch (error) {
+              if (error instanceof McpError) error.message = mcpErrorMessage(error.code, error.message);
+              throw error;
             } finally {
               await callClient.close().catch(() => {});
             }
