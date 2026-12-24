@@ -1011,6 +1011,26 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.equal(output.match(/SQLite replay limit.*2,000,000 bytes.*smaller pages.*file/g)?.length, 2, output);
   });
 
+  it("rejects nested arguments too large for a Pi task checkpoint without failing the session", async () => {
+    const agent = await putAgent("large-nested-arguments", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"],
+      mcpServers: [{ name: "crm", url: mcpUrl }],
+    });
+    const before = modelBodies.length;
+    const calls = mcpCalls.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        const id = "x".repeat(4_300_000);
+        return await tools.mcp.crm__lookup({id}).then(() => "unexpected success", e => String(e));
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    const run = await agent.run("Check a large argument", { throwOnError: false });
+    assert.equal(run.status, "completed", JSON.stringify(run.error));
+    assert.equal(mcpCalls.length, calls);
+    assert.match(JSON.stringify(modelBodies[before + 1]?.messages?.at(-1)), /arguments.*SQLite.*smaller/i);
+  });
+
   it("parses complete nested MCP JSON beyond the model's 50 KiB output limit across an approval", async () => {
     const agent = await putAgent("large-nested-json", {
       model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "web_fetch"], approvalRequired: ["web_fetch"],
