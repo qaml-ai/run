@@ -41,7 +41,7 @@ function exposeTools(adapted, groups, directMcp) {
     return view
   }
   const lookups = ["connections_list", "list_connections", "connections_find", "find_connections"]
-  function alternatives(namespace, key) {
+  function mcpAlternatives(namespace, key) {
     if (typeof key !== "string" || (namespace && namespace !== "mcp")) return {}
     const name = namespace ? key : key.replace(/^mcp__/, "")
     if (directMcp.includes(name)) return { direct: name }
@@ -67,6 +67,18 @@ function exposeTools(adapted, groups, directMcp) {
     }
     return { names }
   }
+  // V2-L97: only fall back to an exact final segment. The adapted keys
+  // include ungrouped tools and retain the registered functions for replay.
+  function alternatives(namespace, key) {
+    const prior = mcpAlternatives(namespace, key)
+    if (prior.fn || prior.direct || namespace || typeof key !== "string" || !key ||
+        key === "then" || key === "toJSON" || key.includes("__")) return prior
+    const suffix = "__" + key
+    const matches = Object.keys(adapted).filter(name => name.length > suffix.length && name.endsWith(suffix))
+    if (matches.length === 1) return { fn: adapted[matches[0]] }
+    if (matches.length > 1) return { ambiguous: matches }
+    return prior
+  }
   function guard(target, namespace, aliases) {
     return new Proxy(target, {
       has(obj, key) { return key in obj || aliases.has(key) || !!alternatives(namespace, key).fn },
@@ -87,9 +99,13 @@ function exposeTools(adapted, groups, directMcp) {
           if (!namespace) message = error.message
         }
         if (aliases.has(key)) return aliases.get(key)
-        const { fn, names, direct } = alternatives(namespace, key)
+        const { fn, names, direct, ambiguous } = alternatives(namespace, key)
         if (direct) throw new TypeError(direct + " is only available as a direct top-level tool call outside codemode. It may wait for user input or approval.")
         if (fn) return fn
+        if (ambiguous) {
+          const candidates = ambiguous.map(name => "tools." + name).join(", ")
+          throw new TypeError("tools." + key + " is ambiguous. Use one of " + candidates + "." + hint)
+        }
         if (names?.length) message = missing + " Did you mean " + names.slice(0, 5).map(name => "tools." + name).join(", ") + "?"
         if (namespace === "mcp" || (!namespace && (key === "mcp" || key.startsWith("mcp__")))) {
           throw new TypeError((names?.length ? message : missing) + mcpHint)

@@ -4,12 +4,12 @@ import { CodemodeSandbox, type CodemodeExecuteOptions } from "@earendil-works/pi
 import { scriptWithBytes } from "../codemode-sandbox/src/guest.ts";
 import { formatDateTimeGlobal, rewriteCodemodeFailureOutput } from "../worker/src/pi/codemode-extension.ts";
 
-function sandbox(t: TestContext, groups: [string, string[]][] = []) {
+function sandbox(t: TestContext, groups: [string, string[]][] = [], ungrouped: string[] = []) {
   const calls: [string, unknown][] = [];
   const vm = new CodemodeSandbox({
-    tools: groups.flatMap(([, names]) => names.map(name => ({
+    tools: groups.flatMap(([, names]) => names).concat(ungrouped).map(name => ({
       name, execute: async (args: unknown) => { calls.push([name, args]); return name; },
-    }))),
+    })),
     globals: [
       { ...formatDateTimeGlobal, execute: (args: unknown) => formatDateTimeGlobal.execute(args, {} as never, {} as never) },
       { name: "api", spread: true, execute: async (args: unknown) => { calls.push(["api", args]); return "api"; } },
@@ -24,6 +24,49 @@ function sandbox(t: TestContext, groups: [string, string[]][] = []) {
     return result.value;
   } };
 }
+
+test("bare names share the registered function and record its full name", async t => {
+  const { value, calls } = sandbox(t, [["mcp", ["mcp__server__save"]], ["repo", ["grep"]]], ["camel__read_skill"]);
+  assert.deepEqual(await value(`
+    return ["read_skill" in tools, tools.read_skill === tools.camel__read_skill,
+      await tools.read_skill({skill:"report"}), await tools.save({}),
+      "read_skill" in tools.repo, "read_skill" in tools.mcp]
+  `), [true, true, "camel__read_skill", "mcp__server__save", false, false]);
+  assert.deepEqual(calls, [["camel__read_skill", { skill: "report" }], ["mcp__server__save", {}]]);
+  for (const expr of ["tools.unknown", "tools.repo.read_skill", "tools.mcp.read_skill"]) {
+    assert.match(String(await value(`try { return ${expr} } catch (e) { return e.message }`)), /does not exist/);
+  }
+});
+
+test("bare MCP names keep the same guest wrapper as the full name", async t => {
+  const { value, calls } = sandbox(t, [["mcp", ["camel__read_skill"]]]);
+  assert.deepEqual(await value(`
+    return [tools.read_skill === tools.camel__read_skill, await tools.read_skill({skill:"report"})]
+  `), [true, "camel__read_skill"]);
+  assert.deepEqual(calls, [["camel__read_skill", { skill: "report" }]]);
+});
+
+test("ambiguous bare names are absent from in checks and list every candidate on access", async t => {
+  const { value, calls } = sandbox(t, [["mcp", ["camel__read_skill"]]], ["other__read_skill"]);
+  assert.equal(await value('return "read_skill" in tools'), false);
+  const message = await value(`try { await tools.read_skill({}) } catch (e) { return e instanceof TypeError && e.message }`);
+  assert.match(String(message), /tools\.read_skill is ambiguous/);
+  for (const part of ["tools.camel__read_skill", "tools.other__read_skill", "Use api() discovery"]) {
+    assert.ok(String(message).includes(part));
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("exact tools and discovery aliases precede bare names and reserved keys stay absent", async t => {
+  const { value, calls } = sandbox(t, [], ["read_skill", "camel__read_skill", "camel__api", "camel__help",
+    "camel__searchTools", "camel__then", "camel__toJSON", "camel__mcp__whatever"]);
+  assert.deepEqual(await value(`
+    return [await tools.read_skill({}), await tools.api("a"), await tools.help({runtime:"env.BROWSER"}),
+      await tools.searchTools("x"), typeof tools.then, typeof tools.toJSON, "then" in tools, "toJSON" in tools]
+  `), ["read_skill", "api", "api", "searchTools", "undefined", "undefined", false, false]);
+  assert.deepEqual(calls, [["read_skill", {}], ["api", ["a"]], ["api", ["browser"]]]);
+  assert.match(String(await value("try { return tools.mcp__whatever } catch(e) { return e.message }")), /await api\("mcp"\)/);
+});
 
 test("MCP aliases stringify the current value without replacing data or changing other tools", async t => {
   const groups: [string, string[]][] = [["mcp", ["bot__get_record"]], ["repo", ["get_file"]]];
