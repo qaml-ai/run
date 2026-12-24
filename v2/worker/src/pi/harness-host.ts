@@ -56,8 +56,8 @@ export const PI_WAKE_FN = "pi_wake";
 export const PI_ACTIVE_INTERVAL_MS = 30_000;
 
 /**
- * Memory-limit breaker. A wake of pi that finds `pi:active` still armed means the last isolate died with pi
- * working (a crash, an out-of-memory kill, a deploy). Each such open is a strike; a run whose recovery always
+ * Recovery breaker. An armed `pi:active` can survive a crash, deploy or Session failure in the same
+ * isolate. Each such open is a strike; a run whose recovery always
  * runs out of memory would otherwise loop through alarm retries until pi's `restartLimit`, re-running model
  * calls each time. The agents package sealed a wake after 3 such strikes; so does this host. A strike older
  * than the window starts the count again (a long run that sees an odd restart is not a loop), and a run settling
@@ -111,6 +111,8 @@ export interface PiHarnessHostOptions {
   readonly jobs: AlarmJobs;
   /** Opens pi over `storage`. Pass `onWake` on to `Harness.open`. */
   readonly open: (storage: SqliteStorage, onWake: NonNullable<HarnessOptions["onWake"]>) => Promise<Harness>;
+  /** Reconcile abandoned work before normal scheduling or new inputs. */
+  readonly beforeResume?: (pi: Harness) => Promise<void>;
   /** When true (the object is being deleted), wake changes write nothing. */
   readonly isDestroying?: () => boolean;
   /** pi went idle (`pi:active` was cancelled). Called after the current call; may be async. */
@@ -129,6 +131,11 @@ export interface PiHarnessHostOptions {
 interface Opened {
   readonly pi: Harness;
   readonly storage: SqliteStorage;
+}
+
+interface OpenAttempt {
+  abandoned: boolean;
+  pi?: Harness;
 }
 
 /**
@@ -153,6 +160,7 @@ export class PiHarnessHost {
   private readonly ctx: DurableObjectState;
   private readonly jobs: AlarmJobs;
   private readonly openPi: PiHarnessHostOptions["open"];
+  private readonly beforeResume: PiHarnessHostOptions["beforeResume"];
   private readonly isDestroying: () => boolean;
   private readonly onIdle: (() => unknown) | undefined;
   private readonly onActive: (() => unknown) | undefined;
@@ -171,6 +179,7 @@ export class PiHarnessHost {
     this.ctx = options.ctx;
     this.jobs = options.jobs;
     this.openPi = options.open;
+    this.beforeResume = options.beforeResume;
     this.isDestroying = options.isDestroying ?? (() => false);
     this.onIdle = options.onIdle;
     this.onActive = options.onActive;
@@ -213,8 +222,8 @@ export class PiHarnessHost {
   }
 
   /**
-   * Called before the first open in an isolate. Throws `PiCrashLoopError` once sealed, and seals on the
-   * third consecutive recovery that ends with the isolate dying.
+   * Called on each open. An armed active job can also mean a failed Session closed in this isolate.
+   * Stop repeated recovery attempts in either case.
    */
   private checkCrashLoop(): void {
     const kv = this.kv;
@@ -297,11 +306,13 @@ export class PiHarnessHost {
     return this.opening;
   }
 
-  private withTimeout<T>(work: Promise<T>, attempt: { abandoned: boolean }): Promise<T> {
+  private withTimeout<T>(work: Promise<T>, attempt: OpenAttempt): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         attempt.abandoned = true;
+        // Recovery can time out after open. Release the session that lastClose is waiting on.
+        void attempt.pi?.close(BG).catch(() => {});
         reject(new Error(`pi did not open within ${this.openTimeoutMs} ms`));
       }, this.openTimeoutMs);
     });
@@ -310,8 +321,9 @@ export class PiHarnessHost {
     return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
   }
 
-  private async doOpen(self: () => Promise<Opened>, attempt: { abandoned: boolean }): Promise<Opened> {
+  private async doOpen(self: () => Promise<Opened>, attempt: OpenAttempt): Promise<Opened> {
     await this.lastClose.catch(() => {});
+    if (attempt.abandoned) throw new Error("pi timed out waiting for the previous session to close");
     // The same storage and prefix the agents package opened, so existing objects open unchanged.
     const storage = await openDurableObjectSqliteStorage(this.ctx.storage, { prefix: PI_STORAGE_PREFIX });
     // V2-L71. Pi 1.10 upserts every indexed column even for a progress update. Its scheduler
@@ -329,28 +341,39 @@ export class PiHarnessHost {
       DROP INDEX IF EXISTS pi_document_revisions_by_kind;
     `);
     compactEmptyRevisions(this.ctx.storage);
-    // pi may call onWake before `open` resolves (its first wake, in a microtask after open).
-    let current: Harness | undefined;
-    const pi = await this.openPi(storage, (wake) => this.onWake(current, wake));
-    current = pi;
-    if (attempt.abandoned) {
-      pi.close(BG).catch(() => {});
-      throw new Error("pi opened after its open timed out");
-    }
+    // V2-L98. A due sleep can call resume from onWake even during open. Delay that until
+    // failed runs have been reconciled, then read the current wake below.
+    let ready = false;
+    const pi = await this.openPi(storage, (wake) => {
+      if (ready && this.opening === self()) this.onWake(pi, wake);
+    });
+    const checkCurrent = () => {
+      if (attempt.abandoned) throw new Error("pi opened after its open timed out");
+      if (this.opening !== self()) {
+        pi.wake(); // throws SessionFailed with the original cause if Pi closed itself
+        throw new Error("pi open was superseded");
+      }
+    };
     try {
-      const closed = pi.closed;
+      checkCurrent();
+      attempt.pi = pi;
+      this.lastClose = pi.closed;
       pi.subscribeClose(() => {
+        if (this.opening !== self()) return;
         if (this.opened?.pi === pi) this.opened = undefined;
-        if (this.opening === self()) this.opening = undefined;
+        this.opening = undefined;
         this.wasActive = false;
         this.resolveInactiveWaiters();
-        this.lastClose = closed;
       });
-      // Open recovered what a dead isolate left running; scheduling starts here.
+      await this.beforeResume?.(pi);
+      checkCurrent();
+      ready = true;
       pi.resume();
       await new Promise((resolve) => setTimeout(resolve, 0));
       this.syncWake(pi.wake());
       await this.jobs.rearm();
+      // subscribeClose may have invalidated this attempt during either await.
+      checkCurrent();
     } catch (error) {
       pi.close(BG).catch(() => {});
       throw error;
@@ -361,12 +384,11 @@ export class PiHarnessHost {
   }
 
   /** pi's `onWake`: must not block. Rows are written synchronously; the alarm is armed after. */
-  private onWake(pi: Harness | undefined, wake: Wake): void {
+  private onWake(pi: Harness, wake: Wake): void {
     if (this.isDestroying()) return;
-    if (pi && this.opened && this.opened.pi !== pi) return; // a closed pi
     // A sleep that came due while this isolate is up: pi arms no timer with onWake, so run it now
     // rather than at the next recovery tick. (onWake may call resume().)
-    if (pi && wake.at !== undefined && wake.at <= this.now()) pi.resume();
+    if (wake.at !== undefined && wake.at <= this.now()) pi.resume();
     if (this.syncWake(wake)) {
       void this.jobs.rearm().catch((error: unknown) => {
         console.error("pi wake: re-arming the alarm failed", error);
@@ -485,19 +507,27 @@ export class PiHarnessHost {
     input: UserInput,
     options: { operationId: string; whenBusy?: "steer" | "followUp" | "reject"; entry?: InputEntry },
   ): Promise<void> {
-    const conversation = await this.rootConversation();
-    await this.admit(() =>
-      conversation.submit(
-        {
-          type: "input",
-          content: input,
-          whenBusy: options.whenBusy ?? "followUp",
-          requestId: options.operationId,
-          ...(options.entry ? { entry: options.entry } : {}),
-        },
-        BG,
-      ),
-    );
+    const pi = await this.pi();
+    try {
+      const conversation = await pi.root(BG);
+      await this.admit(() =>
+        conversation.submit(
+          {
+            type: "input",
+            content: input,
+            whenBusy: options.whenBusy ?? "followUp",
+            requestId: options.operationId,
+            ...(options.entry ? { entry: options.entry } : {}),
+          },
+          BG,
+        ),
+      );
+    } catch (error) {
+      // The failing writer can receive a raw storage error. A read of the
+      // same Session throws the public SessionFailed when that happened.
+      if (this.opened?.pi !== pi) pi.wake();
+      throw error;
+    }
   }
 
   /** Join the running work after its current tool round, or start a run when idle. */

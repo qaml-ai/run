@@ -11,6 +11,7 @@ import type { VmEnvironment } from "../camelfs/container-do.ts";
 import type { VmSize } from "../lib/vm-size.ts";
 import type { BillingUsageEvent, HumanInputRequiredEvent } from "./extensions.ts";
 import { PiHarnessHost } from "./harness-host.ts";
+import { logPiStorageFailure, recoverSubmissions } from "./session-recovery.ts";
 import { historyIndexStats } from "./history-core.ts";
 import type { LegacyCompactionRow, MappedHistoryResult } from "./migrate.ts";
 import { buildPiModels, getModelContextWindow, PI_COMPACT_RESERVE_TOKENS, compactReserveTokens } from "./models.ts";
@@ -120,6 +121,13 @@ export class PiAgentEngine {
         delete: (k) => void host.ctx.storage.sql.exec("DELETE FROM runtime_kv WHERE k = ?1", k),
       },
       onCrashLoop: (strikes) => host.failRunsForCrashLoop(strikes),
+      beforeResume: async (pi) => {
+        runTracker.observeToolStarts(engine(this), pi);
+        if (!this.host.isDestroying()) {
+          await recoverSubmissions(host.ctx.storage.sql, pi, runId =>
+            this.activeTracker?.runId === runId && this.activeTracker.aborted);
+        }
+      },
       open: async (storage, onWake) => {
         const cfg = this.host.getConfig();
         // V2-L65. After eviction, abort still needs the parked tools' cancel hooks. Open
@@ -131,12 +139,17 @@ export class PiAgentEngine {
 
         await extensions.ensureExtensionsInstalled(engine(this), cfg);
 
-        const pi = await Harness.open(
+        return Harness.open(
           storage,
           {
             models: deleting ? createModels() : () => this.currentModels!,
             registry: this.registry,
             onWake,
+            onReport: ({ kind, error }) => {
+              if (kind === "storage_failed") {
+                logPiStorageFailure(cfg.id, this.activeTracker?.runId ?? host.getActiveRunId(), error);
+              }
+            },
             settings: () => {
               if (deleting) return {};
               const cur = this.host.readConfigOrNull();
@@ -197,8 +210,6 @@ export class PiAgentEngine {
           },
           BG,
         );
-        runTracker.observeToolStarts(engine(this), pi);
-        return pi;
       },
     });
   }

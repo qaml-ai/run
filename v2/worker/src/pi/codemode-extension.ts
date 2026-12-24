@@ -64,6 +64,10 @@ export const DEFAULT_CODEMODE_MEMORY_LIMIT_BYTES = VM_HEAP;
 export const DEFAULT_CODEMODE_MAX_ACTIVE_MS = CODEMODE_MAX_TIMEOUT_MS;
 /** Fallback poll interval while the VM sits idle with outstanding nested calls. */
 export const DEFAULT_CODEMODE_BARRIER_POLL_MS = 5_000;
+// V2-L98. Pi 1.10 stores both input.call.arguments and checkpoint.arguments
+// in one pi_tasks record before execution. Keep the pair within 8 MB, leaving
+// the rest of the 8 MiB SQLite row for the task envelope and other columns.
+const MAX_NESTED_ARGUMENT_BYTES = 8_000_000 / 2;
 
 export interface CamelRunCodemodeOptions {
   /** Worker env carrying the `CODEMODE_SANDBOX` cross-worker Durable Object binding. */
@@ -690,6 +694,19 @@ async function executeParkableCodemode(
       }
       return (async () => {
         const vmCallId = parseVmCallId(execOpts?.key);
+        // Already admitted calls must still go through Pi's replay identity check.
+        if ((vmCallId === undefined || !replayKeys.has(vmCallId)) &&
+            Buffer.byteLength(JSON.stringify(toolArgs)) > MAX_NESTED_ARGUMENT_BYTES) {
+          // A thrown admission error means replay divergence to Pi. Return a
+          // tool error the script can catch without logging the arguments.
+          return {
+            isError: true,
+            diagnostics: [{
+              severity: "error", code: "arguments_too_large",
+              message: `Tool arguments exceed the SQLite checkpoint limit of ${MAX_NESTED_ARGUMENT_BYTES.toLocaleString("en-US")} bytes of JSON. Send smaller chunks or pass a file path.`,
+            }],
+          };
+        }
         pendingAdmissions++;
         stateVersion++;
         let nested;

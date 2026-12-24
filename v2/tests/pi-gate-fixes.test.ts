@@ -6,7 +6,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { unstable_startWorker } from "wrangler";
+import { startTestWorker } from "./helpers/test-worker.ts";
+import type { WorkerdStructuredLog } from "miniflare";
 import { CamelRun, defineTool } from "../sdk/src/index.ts";
 
 /**
@@ -84,7 +85,13 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
       { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
     ],
   }));
-  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
+  const storageLogs: string[] = [];
+  const worker = await startTestWorker({ config, dev: {
+    persist: false, logLevel: "none", inspector: false,
+    structuredLogsHandler(log: WorkerdStructuredLog) {
+      if (log.message.includes("pi_storage_failed")) storageLogs.push(log.message);
+    },
+  } });
   t.after(async () => {
     await worker.dispose();
     rmSync(directory, { recursive: true, force: true });
@@ -108,6 +115,105 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
     const res = await fetch(`${baseUrl}/test-wake/${agentId}/${action}`, { method: "POST", body: "{}" });
     assert.ok(res.status === 204 || res.status === 200, `${action}: ${res.status}`);
   };
+
+  await t.test("a storage failure during open never publishes a closed Pi handle", async () => {
+    assert.deepEqual(await gate("close-during-open", "failDuringOpen"), {
+      outcome: "SessionFailed", cached: false, reopened: true, opens: 2,
+    });
+  });
+
+  await t.test("a timed-out recovery releases the session before the next open", async () => {
+    assert.deepEqual(await gate("timeout-during-open", "failDuringOpen", true), {
+      outcome: "pi did not open within 500 ms", cached: false, reopened: true, opens: 2,
+    });
+  });
+
+  await t.test("a live follow-up already queued behind a failed owner still runs after restart", async () => {
+    const agent = await camel.agents.upsert("mixed-recovery", { model: "mock/default", builtins: ["human"] });
+    const paused = await agent.run('Choose [CALL:ask_human {"question":"A or B?"}]');
+    assert.equal(paused.status, "input_required");
+    await gate(agent.id, "queueFollowUp", false);
+    await gate(agent.id, "failPredecessor", paused.id);
+    await control(agent.id, "crash");
+    assert.equal(await gate(agent.id, "recoverFollowUp"), "done");
+    assert.deepEqual(await gate(agent.id, "liveInputs"), []);
+  });
+
+  for (const pending of [true, false]) {
+    await t.test(`a cold abort withdraws the queued follow-up ${pending ? "before" : "after"} receipt acknowledgement`, async () => {
+      const agent = await camel.agents.upsert(`abort-follow-up-${pending}`, { model: "mock/default", builtins: ["human"] });
+      const paused = await agent.run('Choose [CALL:ask_human {"question":"A or B?"}]');
+      assert.equal(paused.status, "input_required");
+      await gate(agent.id, "queueFollowUp", false, pending);
+      await gate(agent.id, "failPredecessor", paused.id);
+      await control(agent.id, "crash");
+      await agent.abort();
+      const state = await gate<GateState>(agent.id, "gateState", "run_live_followup");
+      assert.equal(state.run?.status, "cancelled");
+      assert.doesNotMatch(JSON.stringify(await agent.history()), /valid follow-up/);
+      assert.deepEqual(await gate(agent.id, "liveInputs"), []);
+    });
+  }
+
+  await t.test("a lost submit receipt fails safely and does not retry the committed prompt", async () => {
+    const agent = await camel.agents.upsert("lost-receipt", { model: "mock/default", builtins: [] });
+    assert.equal((await agent.run("Hello")).status, "completed");
+    await gate(agent.id, "loseSubmitReceipt");
+    const failed = await agent.run("Receipt lost", { throwOnError: false });
+    assert.equal(failed.status, "failed");
+    assert.deepEqual(failed.error, { code: "run_failed", message: "Session failed after a storage error; close and reopen it" });
+    const next = await agent.run("Another prompt");
+    assert.equal(next.status, "completed");
+    assert.match(next.text ?? "", /Another prompt/);
+    const history = await agent.history();
+    assert.equal(history.filter(m => m.role === "user" && JSON.stringify(m.content).includes("Receipt lost")).length, 1);
+    assert.equal(history.filter(m => m.role === "assistant" && m.runId === failed.id).length, 0);
+    assert.deepEqual(await gate(agent.id, "liveInputs"), []);
+    const logs = storageLogs.filter(line => line.includes(agent.id));
+    assert.equal(logs.length, 1);
+    assert.match(logs[0]!, /lost receipt/);
+    assert.doesNotMatch(logs[0]!, /hide-me/);
+  });
+
+  for (const restart of [false, true]) {
+    await t.test(`a failed Pi task cannot poison the next prompt ${restart ? "after a sealed restart" : "in the same isolate"}`, async () => {
+      const agent = await camel.agents.upsert(`failed-checkpoint-${restart}`, {
+        model: "mock/default", builtins: ["codemode"],
+        // Suppress eager indexing only to preserve the pre-deploy state until restart.
+        ...(restart ? { history: { enabled: false } } : {}),
+      });
+      const prior = await agent.run("Remember this turn");
+      assert.equal(prior.status, "completed");
+      const history = await agent.history();
+      await gate(agent.id, "failToolCheckpoint");
+      const failed = await agent.run('Checkpoint [CALL:codemode {"code":"return 42"}]', { throwOnError: false });
+      assert.equal(failed.status, "failed");
+      assert.deepEqual(failed.error, { code: "run_failed", message: "Session failed after a storage error; close and reopen it" });
+      if (restart) {
+        assert.deepEqual(await gate(agent.id, "liveInputs"), [{ request_id: failed.id, status: "placed" }]);
+        await gate(agent.id, "sealForRestart");
+        await control(agent.id, "crash");
+        await gate(agent.id, "failToolCheckpoint");
+      } else {
+        await eventually(async () => !(await gate<unknown[]>(agent.id, "liveInputs")).length,
+          "default history indexing did not recover the failed turn");
+      }
+      const next = await agent.run("A new prompt", { throwOnError: false });
+      assert.equal(next.status, "completed", JSON.stringify(next.error));
+      assert.match(next.text ?? "", /A new prompt/);
+      assert.deepEqual(await gate(agent.id, "liveInputs"), []);
+      assert.deepEqual((await agent.history()).slice(0, history.length), history);
+      const state = await gate<GateState>(agent.id, "gateState", failed.id);
+      assert.equal(state.events.filter(e => e === "run_failed").length, 1);
+      assert.deepEqual(state.kv.filter(k => k.k.startsWith("pi_crash_")), []);
+      const logs = storageLogs.filter(line => line.includes(agent.id));
+      assert.equal(logs.length, 1);
+      assert.ok(logs[0]!.includes(failed.id));
+      assert.match(logs[0]!, /SQLITE_TOOBIG test checkpoint/);
+      assert.match(logs[0]!, /"stack":.*at /);
+      assert.doesNotMatch(logs[0]!, /hide-me|hide-this-too/);
+    });
+  }
 
   await t.test("an approval gate's deadline is fixed at the first gate, across a reopen", async () => {
     const refund = defineTool({
@@ -326,6 +432,11 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
       await crash();
       await eventually(async () => (await strikes(agent.id, queued.id)).n === n, `strike ${n} was not recorded`, 8_000);
     }
+    await gate(agent.id, "queueFollowUp", true);
+    assert.deepEqual(await gate(agent.id, "liveInputs"), [
+      { request_id: queued.id, status: "placed" },
+      { request_id: "run_stale_followup", status: "queued" },
+    ]);
     const loopsBefore = provider.loops;
     await crash();
     await eventually(async () => (await gate<GateState>(agent.id, "gateState", queued.id)).run?.status === "failed",
@@ -348,10 +459,14 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
     await delay(500);
     assert.ok(provider.loops <= loopsBefore + 1, "no more model calls after the breaker tripped");
 
-    // A new request lifts the seal (its turn queues behind pi's own copy of the stuck run, which only
-    // pi's restart limit ends).
-    await agent.submit("say fine");
+    // A new request lifts the seal. Neither the stuck generation nor failed follow-ups are replayed.
+    const fresh = await agent.submit("say fine");
     assert.equal((await strikes(agent.id, queued.id)).sealed, false, "a new request lifts the seal");
+    await eventually(async () => {
+      const live = await gate<{ request_id: string; status: string }[]>(agent.id, "liveInputs");
+      return live.length === 1 && live[0]?.request_id === fresh.id && live[0].status === "placed";
+    }, "the new input was not placed on its own");
+    assert.doesNotMatch(JSON.stringify(await agent.history()), /obsolete follow-up/);
 
     // A successful completion clears the count: one strike, then the model answers and the run settles.
     const other = await camel.agents.upsert("crash-reset", { model: "openrouter/openai/gpt-4o-mini", builtins: [] });

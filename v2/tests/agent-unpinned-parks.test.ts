@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { unstable_startWorker } from "wrangler";
+import { startTestWorker } from "./helpers/test-worker.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 
 const ADMIN_SECRET = "test-admin-secret-unpinned-parks";
@@ -82,7 +82,7 @@ async function startUnpinnedWorker() {
       ...agentBindings({ codemode: true, singleMigration: true }),
     }),
   );
-  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
+  const worker = await startTestWorker({ config, dev: { persist: false, logLevel: "none", inspector: false } });
   const baseUrl = (await worker.url).origin;
   const doCall = async <T>(agentId: string, action: string, method = "GET"): Promise<T> => {
     const res = await fetch(`${baseUrl}/_unpinned/agent/${encodeURIComponent(agentId)}/${action}`, { method });

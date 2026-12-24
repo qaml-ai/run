@@ -456,26 +456,28 @@ export async function executeRun(t: Engine, params: {
       }),
     ]);
   } catch (err) {
-    if (t.activeTracker?.runId === runId) {
-      if (t.activeTracker.watchHandle) {
-        await t.activeTracker.watchHandle.stop().catch(() => {});
+    const tracker = t.activeTracker?.runId === runId ? t.activeTracker : null;
+    const apiErr = extractApiError(err);
+    try {
+      // V2-L98. A lost receipt can leave a durable submission. Mark its owner
+      // failed before a wake can reopen Pi during watcher or slot cleanup.
+      return failImmediately(
+        apiErr?.code ?? "run_failed",
+        apiErr?.message ?? (err instanceof Error ? err.message : String(err)),
+      );
+    } finally {
+      if (tracker?.watchHandle) {
+        await tracker.watchHandle.stop().catch(() => {});
       }
-      if (t.activeTracker.slotAcquired) {
-        t.activeTracker.slotAcquired = false;
+      if (tracker?.slotAcquired) {
+        tracker.slotAcquired = false;
         await tenantStub.releaseSlot(runId).catch((err: unknown) => {
           console.warn("concurrency slot release failed", runId, err instanceof Error ? err.message : String(err));
         });
       }
-      t.activeTracker = null;
+      if (t.activeTracker === tracker) t.activeTracker = null;
+      if (t.host.getActiveRunId() === runId) t.host.setActiveRunId(null);
     }
-    if (t.host.getActiveRunId() === runId) {
-      t.host.setActiveRunId(null);
-    }
-    const apiErr = extractApiError(err);
-    return failImmediately(
-      apiErr?.code ?? "run_failed",
-      apiErr?.message ?? (err instanceof Error ? err.message : String(err)),
-    );
   }
 }
 
@@ -896,8 +898,11 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
     ).toArray());
   const cancelling = mapWithConcurrency(children, 6, link =>
     cancelChildRun(t.host.env, t.host.getConfig().tenantId, link.agentId, link.runId));
-  // Mark a cold pending tracker aborted before ensureStarted can replay its prompt.
-  if (!t.activeTracker && activeOrPaused.some(row => row.prompt_pending)) getOrRehydrateActiveTracker(t);
+  // V2-L96, V2-L98. Opening Pi can place a queued prompt even after we
+  // acknowledged its receipt. Mark the tracker aborted before either recovery path.
+  if (!t.activeTracker && activeOrPaused.length && (!t.harness.isOpen() || activeOrPaused.some(row => row.prompt_pending))) {
+    getOrRehydrateActiveTracker(t);
+  }
   const stoppedRunId = await stopActiveTrackerForAbort(t);
   if (stoppedRunId) cancelledRunIds.push(stoppedRunId);
 

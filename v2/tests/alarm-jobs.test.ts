@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { unstable_startWorker } from "wrangler";
+import { startTestWorker } from "./helpers/test-worker.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 
 /**
@@ -106,7 +106,7 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
     },
     migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "JobsDO"] }],
   }));
-  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
+  const worker = await startTestWorker({ config, dev: { persist: false, logLevel: "none", inspector: false } });
   t.after(() => worker.dispose());
   const baseUrl = (await worker.url).origin;
 
