@@ -220,7 +220,8 @@ export interface ActiveRunTracker {
   slotExpiresAt: number;
   settling: boolean;
   settled: boolean;
-  submitting?: boolean;
+  promptPending?: boolean; // Durable until Pi accepts the request.
+  submitting?: boolean; // This isolate owns preparation and submit.
   pausedForInput: boolean;
   runLimits: ResolvedRunLimits;
   limitError: { code: string; message: string } | null;
@@ -242,6 +243,7 @@ export type ActiveRunRow = {
   spend_limit_usd: number | null;
   baseline_entry_id: number | null;
   pi_progress_json: string | null;
+  prompt_pending?: number;
   agent_seg_started_at: number | null;
   billing_model: string | null;
   billing_key_scope: string | null;

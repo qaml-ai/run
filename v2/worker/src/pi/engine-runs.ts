@@ -6,7 +6,7 @@ import type { Engine } from "./engine-context.ts";
 import { assertPlatformFunds } from "../starter-credit.ts";
 import { reportFundingBlocked } from "../funding-guard.ts";
 import { isMockModel } from "../lib/runtime-env.ts";
-import type { JsonObject, TaskId } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type JsonObject, type TaskId } from "@earendil-works/pi-durable";
 import { assertByokInfraFunds, platformCreditReserve } from "../tenant/shared.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, emptyUsage, extractApiError, type AgentConfig, type RunFile, type RunRecord, type StartRunHints } from "../types.ts";
@@ -18,7 +18,7 @@ import { CamelRunUserEntry } from "./migrate.ts";
 import { hasKnownModelPrice, assertModelCostResolved, resolveTenantByokProvider } from "./models.ts";
 import { modelRetiredError, parsePiModelRef, retirementOf } from "../model-ids.ts";
 import { cmaSessionIdOfKey, cmaThreadIdOfHandle } from "../compat/anthropic/webhook-events.ts";
-import { type ActiveRunRow, type ActiveRunTracker, type PiPendingInputMetadata, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
+import { BG, type ActiveRunRow, type ActiveRunTracker, type PiPendingInputMetadata, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
 import { ensureMcpExtensionReady, provisionRepoEarly } from "./engine-extensions.ts";
 import { buildUserInputWithFiles, pinLegacyModel, refreshModels, syncConversationConfig } from "./engine-models.ts";
 import { accrueTrackerAgentTime, finishRunObservations, getOrRehydrateActiveTracker, latestRootEntryId, persistTrackerProgress, reattachActiveTracker, rehydrateTracker, runHasParkedWaits, serializeStreamProgress, startWatchForTracker } from "./engine-run-tracker.ts";
@@ -377,6 +377,8 @@ export async function executeRun(t: Engine, params: {
       openToolCalls: new Set(),
       seenToolEnds: new Set(),
       baselineEntryId,
+      promptPending: true,
+      submitting: true,
       submissionId: null,
       submissionFinished: false,
       answerEntryId: null,
@@ -405,7 +407,7 @@ export async function executeRun(t: Engine, params: {
     };
     const started = t.host.ctx.storage.transactionSync(() => {
       const updated = t.host.ctx.storage.sql.exec(
-        `UPDATE runs SET status = 'running', baseline_entry_id = ?1, usage_json = ?2, agent_seg_started_at = ?4,
+        `UPDATE runs SET status = 'running', prompt_pending = 1, baseline_entry_id = ?1, usage_json = ?2, agent_seg_started_at = ?4,
                billing_model = ?5, spend_limit_usd = ?6, billing_key_scope = ?7, run_limits_json = ?8,
                pi_progress_json = coalesce(?9, pi_progress_json)
            WHERE id = ?3 AND status = 'queued'`,
@@ -436,42 +438,10 @@ export async function executeRun(t: Engine, params: {
       return true;
     });
     if (!started) return failImmediately("cancelled", "Run stopped before Pi accepted the prompt");
-    // Native `githubRepos`: cloned once the run passed its checks and holds its lease (renewed per clone step). A run
-    // cancelled meanwhile was settled by the abort: nothing is submitted.
-    if (cfg.githubRepos?.length && t.host.prepareGitHubRepos) {
-      const noteChanged = await t.host.prepareGitHubRepos(runId);
-      if (t.activeTracker !== tracker || tracker.aborted) return { record: t.host.materializeRunRecord(runId), parked: false };
-      if (noteChanged) {
-        const root = await t.getRootConversation();
-        if (root) await syncConversationConfig(t, root, cfg, maxSteps);
-        if (t.activeTracker !== tracker || tracker.aborted) return { record: t.host.materializeRunRecord(runId), parked: false };
-      }
-    }
-    provisionRepoEarly(t, cfg, "run");
-    // The workspace VM boots while the model reads the prompt (gated: interactive bash agents, not swarm children/bursts).
-    t.prewarmVm(cfg, "run", { activeBusyAgents: hints?.activeBusyAgents });
-
-    if (t.host.hasEventSubscribers()) {
-      await startWatchForTracker(t, tracker);
-    }
-
-    const entryData: JsonObject = {
-      runId,
-      ...(actor ? { actor, requestId: runRow?.idempotency_key ?? null } : {}),
-      ...(verifiedFiles.length > 0
-        ? { files: JSON.parse(JSON.stringify(verifiedFiles)) }
-        : {}),
-    };
-    tracker.submitting = true;
-    try {
-      await t.harness.submit(userInput, {
-        operationId: runId,
-        whenBusy: "followUp",
-        entry: { kind: CamelRunUserEntry.kind, data: entryData },
-      });
-    } finally {
-      tracker.submitting = false;
-    }
+    // On failure keep ownership until the catch below has released the slot and detached the tracker.
+    await submitPendingPrompt(t, tracker, cfg, { userInput, verifiedFiles }, runRow?.idempotency_key, maxSteps, hints);
+    tracker.submitting = false;
+    if (tracker.promptPending) return { record: t.host.materializeRunRecord(runId), parked: false };
 
     const waitPromise = t.host.waitForRunSettlement(runId);
     const trackPromise = t.trackSubmissionSettlement(tracker);
@@ -507,6 +477,79 @@ export async function executeRun(t: Engine, params: {
       apiErr?.message ?? (err instanceof Error ? err.message : String(err)),
     );
   }
+}
+
+function markSubmitted(t: Engine, tracker: ActiveRunTracker): void {
+  t.host.ctx.storage.sql.exec("UPDATE runs SET prompt_pending = 0 WHERE id = ?", tracker.runId);
+  tracker.promptPending = false;
+}
+
+async function submitPendingPrompt(
+  t: Engine, tracker: ActiveRunTracker, cfg: AgentConfig,
+  { userInput, verifiedFiles }: Awaited<ReturnType<typeof buildUserInputWithFiles>>,
+  requestId?: string | null, maxSteps?: number, hints?: StartRunHints,
+): Promise<void> {
+  const { runId, actor } = tracker;
+  const stopped = () => t.activeTracker !== tracker || tracker.aborted || tracker.settled || t.host.isDestroying();
+  if (stopped()) return;
+  if (cfg.githubRepos?.length && await t.host.prepareGitHubRepos?.(runId)) {
+    if (stopped()) return;
+    const root = await t.getRootConversation();
+    if (root) await syncConversationConfig(t, root, cfg, maxSteps);
+  }
+  if (stopped()) return;
+  provisionRepoEarly(t, cfg, "run");
+  t.prewarmVm(cfg, "run", { activeBusyAgents: hints?.activeBusyAgents });
+  if (t.host.hasEventSubscribers()) await startWatchForTracker(t, tracker);
+  if (stopped() || !t.host.ctx.storage.sql.exec(
+    "SELECT 1 FROM runs WHERE id = ? AND status = 'running' AND prompt_pending = 1", runId,
+  ).toArray().length) return;
+
+  const entryData: JsonObject = {
+    runId,
+    ...(actor ? { actor, requestId: requestId ?? null } : {}),
+    ...(verifiedFiles.length ? { files: JSON.parse(JSON.stringify(verifiedFiles)) } : {}),
+  };
+  await t.harness.submit(userInput, {
+    operationId: runId,
+    whenBusy: "followUp",
+    entry: { kind: CamelRunUserEntry.kind, data: entryData },
+  });
+  markSubmitted(t, tracker);
+}
+
+// V2-L96. Pi may have accepted the request just before eviction, before markSubmitted ran.
+export async function recoverPendingPrompt(t: Engine, tracker: ActiveRunTracker): Promise<void> {
+  const { runId } = tracker;
+  const storage = await t.harness.storage();
+  if (await storage.submissionByRequest(ROOT_CONVERSATION_ID, runId, BG)) {
+    markSubmitted(t, tracker);
+    return;
+  }
+  if (tracker.aborted || t.activeTracker !== tracker) return;
+  // Rebuild the admitted batch in queue order, including attachments but excluding later steers.
+  const rows = t.host.ctx.storage.sql.exec<{
+    id: string; prompt: string; max_steps: number; idempotency_key: string | null; files_json: string | null;
+  }>(`SELECT r.id, r.prompt, r.max_steps, r.idempotency_key, f.files_json
+       FROM runs r LEFT JOIN run_files f ON f.run_id = r.id
+       WHERE r.status = 'running' AND (r.id = ?1 OR (r.batched_into = ?1 AND r.while_running <> 'steer'))
+       ORDER BY r.id = ?1 DESC, r.started_at, r.rowid`, runId).toArray();
+  const leader = rows[0];
+  if (leader?.id !== runId) return;
+  const files = rows.flatMap(row => {
+    if (!row.files_json) return [];
+    const batch = JSON.parse(row.files_json) as { lineage: string; files: RunFile[] };
+    return batch.files.map(file => ({ lineage: batch.lineage, file }));
+  });
+  const cfg = { ...t.host.getConfig(), model: tracker.billingModel, keyScope: tracker.billingKeyScope };
+  const maxSteps = leader.max_steps || undefined;
+  await refreshModels(t, cfg);
+  await t.ensureRoot(cfg, maxSteps);
+  await ensureMcpExtensionReady(t, cfg);
+  const input = await buildUserInputWithFiles(t, cfg, rows.map(row => row.prompt).join("\n\n"), files);
+  const root = await t.getRootConversation();
+  if (root) await syncConversationConfig(t, root, cfg, maxSteps);
+  await submitPendingPrompt(t, tracker, cfg, input, leader.idempotency_key, maxSteps);
 }
 
 async function finalizeAbortedInputs(t: Engine, runId: string, inputs: Array<{ id: string; tool_call_id: string; prompt_json: string | null }>, reasonText: string): Promise<void> {
@@ -640,7 +683,7 @@ export async function resumeRunAfterInput(t: Engine, runId: string, inputId: str
   const reattach = !tracker || tracker.runId !== runId || tracker.settled;
   if (reattach) {
     const runRow = t.host.ctx.storage.sql.exec<ActiveRunRow>(
-      `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at, billing_model, billing_key_scope
+      `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, prompt_pending, agent_seg_started_at, billing_model, billing_key_scope
          FROM runs WHERE id = ?1 LIMIT 1`,
       runId,
     ).one();
@@ -818,8 +861,8 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
     inputStatus,
   );
   const activeOrPaused = t.host.ctx.storage.sql
-    .exec<{ id: string; actor: string | null; billing_model: string | null; config_hash: string | null }>(
-      `SELECT id, actor, billing_model, config_hash FROM runs WHERE status IN ('running', 'input_required')`,
+    .exec<{ id: string; actor: string | null; billing_model: string | null; config_hash: string | null; prompt_pending: number }>(
+      `SELECT id, actor, billing_model, config_hash, prompt_pending FROM runs WHERE status IN ('running', 'input_required')`,
     )
     .toArray();
 
@@ -853,6 +896,8 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
     ).toArray());
   const cancelling = mapWithConcurrency(children, 6, link =>
     cancelChildRun(t.host.env, t.host.getConfig().tenantId, link.agentId, link.runId));
+  // Mark a cold pending tracker aborted before ensureStarted can replay its prompt.
+  if (!t.activeTracker && activeOrPaused.some(row => row.prompt_pending)) getOrRehydrateActiveTracker(t);
   const stoppedRunId = await stopActiveTrackerForAbort(t);
   if (stoppedRunId) cancelledRunIds.push(stoppedRunId);
 

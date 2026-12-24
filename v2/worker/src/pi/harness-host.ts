@@ -511,7 +511,12 @@ export class PiHarnessHost {
     const { pi, storage } = await this.open();
     const record = await storage.submissionByRequest(conversation.id, operationId, context);
     const submission = record ? await pi.submission(record.id, context) : undefined;
-    if (!submission) return { operationId, status: "unanswered", reason: "not_found" };
+    if (!submission) return {
+      operationId, status: "unanswered", reason: "not_found",
+      detail: record
+        ? "Pi recorded the request but could not load its submission"
+        : "Pi has no record of the prompt marked as submitted by the runtime",
+    };
     const settled: SettledSubmissionRecord = await submission.wait(context);
     if (settled.status === "unanswered") {
       const { reason, detail } = settled as { reason?: unknown; detail?: unknown };

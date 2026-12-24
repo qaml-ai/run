@@ -258,6 +258,7 @@ export function ensureSql(t: Agent): void {
         ended_at INTEGER,
         baseline_entry_id INTEGER,
         pi_progress_json TEXT,
+        prompt_pending INTEGER NOT NULL DEFAULT 0,
         agent_seg_started_at INTEGER,
         billing_model TEXT,
         billing_key_scope TEXT
@@ -482,6 +483,8 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["baseline_entry_id", "INTEGER"],
     ["run_limits_json", "TEXT"],
     ["pi_progress_json", "TEXT"],
+    // V2-L96. Older running rows must never replay their prompts.
+    ["prompt_pending", "INTEGER NOT NULL DEFAULT 0"],
     // V2-L87: independent of Pi checkpoints. NULL for runs created before trace propagation.
     ["trace_context_json", "TEXT"],
     ["output_schema_retries", "INTEGER"],
