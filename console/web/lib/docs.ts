@@ -7,5 +7,5 @@ export type DocsPage =
 
 export const docsUrl = (page: DocsPage) => `${DOCS}/${page}`;
 
-/** How goals work: the "End users, goals and customer events" section of the MCP server guide. */
-export const GOALS_GUIDE = `${DOCS}/mcp-server#end-users-goals-and-customer-events`;
+/** How goals work: the "People, goals, customer events, and experiments" section of the MCP server guide. */
+export const GOALS_GUIDE = `${DOCS}/mcp-server#people-goals-customer-events-and-experiments`;
