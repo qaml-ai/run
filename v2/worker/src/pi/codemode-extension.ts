@@ -109,6 +109,15 @@ const CodemodeRunReadDoc = defineDoc<{ result?: JsonObject }>({
   checkpointWhen: () => false,
 });
 
+// Read-only view of Pi 1.10's task journal for scripts parked before V2-L99.
+const CodemodeJournalReadDoc = defineDoc<{ entries: { global?: { name: string } }[] }>({
+  kind: "pi.codemode.journal",
+  version: 1,
+  scope: "task",
+  initial: () => ({ entries: [] }),
+  checkpointWhen: () => false,
+});
+
 export function createCamelRunCodemodeSandbox(
   options: CamelRunCodemodeOptions,
 ): RemoteCodemodeSandbox {
@@ -576,6 +585,7 @@ async function executeParkableCodemode(
   // namespaces. Keep the same grouping across restarts and approval parks.
   let namespaces: Map<string, string> | undefined;
   let cryptoSeed: number[] | null = null;
+  let replayDecodes = 0;
   const directMcp: string[] = [];
   const schemas = new Map<string, unknown>();
   const replayKeys = new Map<number, string | undefined>();
@@ -591,7 +601,7 @@ async function executeParkableCodemode(
       }
       if (directMcp.length && !groups.has("mcp")) groups.set("mcp", []);
       files = names.has("__part");
-      const script = scriptWithBytes(code, names.has("__get"), files, [...groups], directMcp, cryptoSeed);
+      const script = scriptWithBytes(code, names.has("__get"), files, [...groups], directMcp, cryptoSeed, replayDecodes);
       const innerRun = opts.sandbox.start(script, {
         ...runOptions,
         onCall(call) {
@@ -668,7 +678,14 @@ async function executeParkableCodemode(
           if (callers && !callers.includes("tools") && declared.get(name)?.name === "mcp") pairs.push([name, null]);
         }
         namespaces = new Map();
-        for (const [name, namespace] of await api.memo("codemode.namespaces", pairs, ctx)) {
+        const saved = await api.memo<typeof pairs>("codemode.namespaces", ctx);
+        if (saved) {
+          // Pi restores the old globals and checks call IDs and arguments. Replay
+          // just the recorded __decode calls, then decode new responses locally.
+          const journal = await api.snapshot(CodemodeJournalReadDoc, api.taskId, ctx);
+          replayDecodes = journal?.entries.filter(e => e.global?.name === "__decode").length ?? 0;
+        }
+        for (const [name, namespace] of saved ?? await api.memo("codemode.namespaces", pairs, ctx)) {
           if (name === null) cryptoSeed = namespace;
           else if (namespace === null) directMcp.push(name);
           else namespaces.set(name, namespace);

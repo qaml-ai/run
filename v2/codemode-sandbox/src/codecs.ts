@@ -49,8 +49,20 @@ class TextDecoder {
       bytes = joined
       this.#tail = undefined
     }
-    let text = ""
+    let text = "", checked = 0
     for (let i = 0; i < bytes.length;) {
+      // V2-L99. Build ASCII in blocks so a 15 MiB response and its text fit
+      // together in QuickJS. Fall through to UTF-8 for the entire mixed block.
+      if (i >= checked && bytes.length - i >= 4096) {
+        checked = i + 4096
+        const block = String.fromCharCode.apply(null, bytes.subarray(i, checked))
+        if (!/[\x80-\xff]/.test(block)) {
+          text += block
+          this.#started = true
+          i = checked
+          continue
+        }
+      }
       const start = i, b = bytes[i++]
       let c = b
       if (b >= 128) {

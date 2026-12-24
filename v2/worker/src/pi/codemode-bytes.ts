@@ -72,10 +72,5 @@ export function fetchGlobals(options: (signal?: AbortSignal) => Promise<WebOptio
       if (typeof id === "string") pending.get(id)?.release();
       return undefined;
     },
-  }, {
-    name: "__decode",
-    async execute(data) {
-      return new TextDecoder().decode(Buffer.from(String(data), "base64"));
-    },
   }];
 }

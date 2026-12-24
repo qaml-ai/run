@@ -380,6 +380,58 @@ for (const direct of [false, true]) {
   });
 }
 
+test("a parked fetch replays the old __decode call and decodes new data without that global", async t => {
+  const models = await buildPiModels({ env: makeBaseEnv(), tenantId: "tnt_fetch", credentialLookup: async () => null });
+  const registry = createRegistry();
+  const inputs: HumanInputRequiredEvent[] = [];
+  registry.install(createCamelRunHumanExtension({ onInputRequired: ev => { inputs.push(ev); } }));
+  const remote = makeTrackedRemote(await wasmPromise);
+  let legacy = true, fetches = 0, decodes = 0;
+  const globals = fetchGlobals(async () => ({
+    fetcher: async () => Response.json({ name: "雪" + ++fetches }),
+  }));
+  registry.install(createCamelRunCodemodeExtension({
+    globals: () => legacy ? [...globals, {
+      name: "__decode",
+      async execute(data) {
+        decodes++;
+        return Buffer.from(String(data), "base64").toString();
+      },
+    }] : globals,
+    remote: () => ({
+      execute(request, exchange) {
+        // Reproduce the pre-V2-L99 guest's RPC sequence on the first attempt.
+        if (legacy) request.data.code = request.data.code.replace("await res.json()",
+          "JSON.parse(await __decode(new Uint8Array(await res.arrayBuffer()).toBase64()))");
+        return remote.remoteFactory().execute(request, exchange);
+      },
+    }),
+  }));
+  const harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
+  t.after(() => harness.close(BACKGROUND_CONTEXT));
+  const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: { provider: "mock", modelId: "default" } } });
+  const code = `
+    const res = await fetch("https://example.org/first");
+    const before = await res.json();
+    await tools.ask_human({ question: before.name });
+    const after = await (await fetch("https://example.org/second")).json();
+    return before.name + "/" + after.name;
+  `;
+  const sub = await root.submit({ type: "input", content: `[CALL:codemode ${JSON.stringify({ code })}] done` }, BACKGROUND_CONTEXT);
+  await waitFor(() => !harness.wake().active && inputs.length === 1);
+  assert.equal(decodes, 1);
+  legacy = false;
+  const input = inputs[0]!;
+  await harness.signal(input.taskId as TaskId, HumanInputSignal, input.inputId,
+    { approved: true, answer: "yes", at: Date.now() }, BACKGROUND_CONTEXT);
+  await sub.wait(BACKGROUND_CONTEXT);
+  const result = lastToolResultText((await root.context(BACKGROUND_CONTEXT)).messages);
+  assert.equal(result.isError, false, result.text);
+  assert.match(result.text, /雪1\/雪2/);
+  assert.equal(fetches, 2);
+  assert.equal(decodes, 1);
+});
+
 test("codemode parks at $0 on nested ask_human, leaves CodemodeRunDoc.result unset, survives >15m sleep and SQLite reopen, and replays journal", async (t) => {
   const wasm = await wasmPromise;
   const models = await buildPiModels({

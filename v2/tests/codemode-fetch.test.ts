@@ -213,6 +213,34 @@ test("QuickJS has no ambient network and round-trips binary file writes over Pi 
   assert.equal(files.get("hello"), Buffer.from("world").toString("base64"));
 });
 
+test("response and blob text decode UTF-8 across block boundaries from the downloaded pages alone", async t => {
+  const calls: string[] = [];
+  const body = Buffer.concat([
+    Buffer.from("\ufeff" + "a".repeat(4092) + "🐪" + "b".repeat(CHUNK - 4100) + "雪\ufeff"),
+    Buffer.from([0xe2, 65, 0xf0, 0x90]),
+  ]);
+  const globals = fetchGlobals(async () => ({ fetcher: async () => new Response(body) }));
+  const vm = new CodemodeSandbox({
+    globals: globals.map(g => ({ ...g, execute: (args: unknown) => {
+      calls.push(g.name);
+      return g.execute(args, {} as never, {} as never);
+    } })),
+  });
+  t.after(() => vm.close());
+  const result = await vm.execute(scriptWithBytes(`
+    const r = await fetch("https://example.org")
+    const blob = await r.blob()
+    const first = await blob.text()
+    const second = await blob.text()
+    const text = await new Response(await blob.arrayBuffer()).text()
+    return [first.length, first.slice(4090, 4096), first.slice(-6), first === second, first === text, r.bodyUsed]
+  `, true, false));
+  if (!result.ok) assert.fail(result.error.message);
+  const expected = new TextDecoder().decode(body);
+  assert.deepEqual(result.value, [expected.length, expected.slice(4090, 4096), expected.slice(-6), true, true, true]);
+  assert.deepEqual(calls, ["__get", "__next"]);
+});
+
 test("raw fetch hints are conditional and preserve response bytes", async t => {
   const body = new Uint8Array([255, 0, 1]);
   const scrapeTools = ["web_fetch", "web_extract"] as const;
