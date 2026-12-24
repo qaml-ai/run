@@ -102,3 +102,4 @@ ledger remains in `docs/design/camel-fs-v0-limitations.md`.
 | V2-L93 | 2026-12-23 | Hourly web_search and bash canaries reused agent history. After 336 runs, search crossed long-context pricing and exceeded $0.05. | Create a fresh agent per probe and delete it after verification. |
 | V2-L94 | 2026-12-24 | Codemode lacked file metadata, deletion, directory creation, JSON responses and timers. Guessed MCP names and legacy help calls failed without useful discovery. | Cover the guest APIs, permission checks and durable replay. Point discovery to api("mcp"). |
 | V2-L95 | 2026-12-24 | First output after a parked wait included the entire wait in firstTokenMs. | Measure elapsed active segments when recording the first mark. |
+| V2-L96 | 2026-12-24 | An alarm during GitHub cloning could mistake a running run for a missing Pi operation before its prompt was submitted. | Persist pending submission at start and check Pi by request ID before replay after eviction. |

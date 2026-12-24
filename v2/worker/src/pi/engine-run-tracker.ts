@@ -31,6 +31,7 @@ import { markFirstOutput, readFirstToolMs } from "./run-speed.ts";
 import { flushSettlement, renewConcurrencySlotIfDue } from "./engine-billing.ts";
 import { recordEntryMeta } from "./engine-history.ts";
 import { captureTool } from "../agent/otel-tools.ts";
+import { recoverPendingPrompt } from "./engine-runs.ts";
 import { runVerification } from "./engine-verify.ts";
 
 interface PiRunProgress {
@@ -127,6 +128,7 @@ function canAttachTracker(t: Engine, tracker: ActiveRunTracker | null | undefine
       !tracker.pausedForInput &&
       !tracker.aborted &&
       !tracker.submitting &&
+      !tracker.promptPending &&
       !tracker.watchPromise &&
       !t.host.isDestroying() &&
       t.harness.isOpen(),
@@ -143,7 +145,7 @@ export function getOrRehydrateActiveTracker(t: Engine): ActiveRunTracker | null 
   if (!t.host.readConfigOrNull()) return null;
 
   const row = t.host.ctx.storage.sql.exec<ActiveRunRow>(
-    `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at, billing_model, billing_key_scope, commit_meta_json
+    `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, prompt_pending, agent_seg_started_at, billing_model, billing_key_scope, commit_meta_json
        FROM runs
        WHERE status IN ('running', 'input_required') AND batched_into IS NULL
        ORDER BY started_at DESC
@@ -178,6 +180,15 @@ export async function reattachActiveTracker(t: Engine): Promise<void> {
   const tracker = getOrRehydrateActiveTracker(t);
   // V2-L58. The 30s pi:active alarm comes through here even during a long gap between deltas.
   if (tracker?.slotAcquired && !tracker.aborted && t.harness.isActive()) renewConcurrencySlotIfDue(t, tracker);
+  if (tracker?.promptPending && !tracker.submitting && !tracker.aborted && !tracker.pausedForInput && !tracker.settled) {
+    // Claim before the first await. Opening the root can itself re-enter ensureStarted.
+    tracker.submitting = true;
+    try {
+      await recoverPendingPrompt(t, tracker);
+    } finally {
+      tracker.submitting = false;
+    }
+  }
   if (!canAttachTracker(t, tracker)) return;
 
   const statusRow = t.host.ctx.storage.sql
@@ -291,6 +302,7 @@ export function rehydrateTracker(t: Engine, row: ActiveRunRow): ActiveRunTracker
   }
   return {
     runId: row.id,
+    promptPending: row.prompt_pending === 1,
     otel: progress?.otel,
     billingKeyScope: row.billing_key_scope,
     billingModel: concreteModelId(row.billing_model ?? t.host.getConfig().model, t.host.env),
@@ -918,6 +930,7 @@ function countRunModelResponses(t: Engine, tracker: ActiveRunTracker): number | 
 }
 
 export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, attachWatch = false): Promise<void> {
+  if (tracker.promptPending || tracker.submitting) return Promise.resolve();
   if (tracker.watchPromise) return tracker.watchPromise;
   let work!: Promise<void>;
   work = (async () => {

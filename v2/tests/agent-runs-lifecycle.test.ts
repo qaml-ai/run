@@ -27,8 +27,8 @@ function objectState(t: TestContext) {
     setAlarm: async () => {},
     deleteAlarm: async () => {},
   };
-  const { ctx } = agentContext(storage);
-  return { db, ctx, kv };
+  const { ctx, flushWaitUntil } = agentContext(storage);
+  return { db, ctx, kv, flushWaitUntil };
 }
 
 function makeAgentConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
@@ -55,7 +55,7 @@ function makeAgentConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
 }
 
 function makeAgent(t: TestContext, env: Env, cfg = makeAgentConfig()) {
-  const { db, ctx, kv } = objectState(t);
+  const { db, ctx, kv, flushWaitUntil } = objectState(t);
   const instance = new AgentDO(ctx, env);
   const a = instance as unknown as Agent;
   ensureSql(a);
@@ -64,7 +64,7 @@ function makeAgent(t: TestContext, env: Env, cfg = makeAgentConfig()) {
     JSON.stringify(cfg),
     cfg.updatedAt,
   );
-  return { instance, a, db, ctx, kv };
+  return { instance, a, db, ctx, kv, flushWaitUntil };
 }
 
 function insertRunRow(
@@ -471,4 +471,126 @@ test("enqueueOrRunPi keeps billing hints on immediate starts and strips them whe
     preacquiredSlot: true,
     refreshSlot: true,
   });
+});
+
+function repoAgent(t: TestContext) {
+  const tenant = {
+    async getProfile() { return {}; },
+    async getRepo() { return null; },
+    async releaseSlot() {},
+    async renewSlot() {},
+    async webProviderState() { return {}; },
+    async settleUsage() {},
+  };
+  const env = { TENANT_DO: { idFromName: (id: string) => id, get: () => tenant } } as unknown as Env;
+  const state = makeAgent(t, env, makeAgentConfig({
+    model: "mock/echo",
+    githubRepos: [{ id: "repo", url: "https://github.com/org/repo", mountPath: "/workspace/repo", checkout: null, hasToken: false }],
+  }));
+  Object.assign(state.ctx.storage, { transaction: async <T>(fn: () => Promise<T>) => fn() });
+  const engine = state.a.ensurePiEngine() as unknown as Engine;
+  async function restart() {
+    await state.flushWaitUntil();
+    await engine.dispose();
+    const instance = new AgentDO(state.ctx, env);
+    const restarted = instance as unknown as Agent;
+    ensureSql(restarted);
+    return { instance, engine: restarted.ensurePiEngine() as unknown as Engine };
+  }
+  return { ...state, engine, restart };
+}
+
+test("an alarm during GitHub clone leaves the prompt to the original submitter", async t => {
+  const { instance, a, engine, db, flushWaitUntil } = repoAgent(t);
+  insertRunRow(a, { id: "run_repo", status: "queued", startedAt: Date.now() });
+  const submit = t.mock.method(engine.harness, "submit");
+  let clones = 0;
+  engine.host.prepareGitHubRepos = async () => {
+    clones++;
+    assert.equal(db.prepare("SELECT prompt_pending FROM runs WHERE id = 'run_repo'").get()!.prompt_pending, 1);
+    await instance.alarm();
+    await engine.activeTracker?.watchPromise;
+    assert.equal(engine.host.materializeRunRecord("run_repo").status, "running");
+    assert.equal(submit.mock.callCount(), 0);
+  };
+  const { record } = await a.ensurePiEngine().executeRun({
+    runId: "run_repo", prompt: "hi", files: [], outputSchema: null, spendLimitUsd: null, slotAcquired: true,
+  });
+  await flushWaitUntil();
+  assert.equal(record.status, "completed", JSON.stringify(record.error));
+  assert.equal(clones, 1);
+  assert.equal(submit.mock.callCount(), 1);
+  assert.equal(db.prepare("SELECT prompt_pending FROM runs WHERE id = 'run_repo'").get()!.prompt_pending, 0);
+});
+
+test("alarm recovers a pending prompt after eviction and prepares GitHub clones once", async t => {
+  const { a, db, engine: original, restart, flushWaitUntil } = repoAgent(t);
+  await original.ensureRoot();
+  insertRunRow(a, { id: "run_repo", status: "running", startedAt: Date.now() });
+  db.exec("UPDATE runs SET prompt_pending = 1, baseline_entry_id = 0");
+  insertRunRow(a, { id: "follower", status: "running", startedAt: Date.now(), batchedInto: "run_repo" });
+  db.exec("UPDATE runs SET prompt = 'follow up' WHERE id = 'follower'");
+  const { instance, engine } = await restart();
+  const submit = t.mock.method(engine.harness, "submit");
+  let clones = 0;
+  engine.host.prepareGitHubRepos = async () => {
+    clones++;
+    await engine.ensureStarted();
+    assert.equal(submit.mock.callCount(), 0);
+  };
+  await instance.alarm();
+  await engine.activeTracker?.watchPromise;
+  const record = engine.host.materializeRunRecord("run_repo");
+  await flushWaitUntil();
+  assert.equal(record.status, "completed", JSON.stringify(record.error));
+  assert.equal(clones, 1);
+  assert.equal(submit.mock.callCount(), 1);
+  assert.equal(submit.mock.calls[0]!.arguments[0], "hi\n\nfollow up");
+  assert.equal(db.prepare("SELECT prompt_pending FROM runs WHERE id = 'run_repo'").get()!.prompt_pending, 0);
+});
+
+test("a pending marker left after Pi accepted the request does not replay the prompt", async t => {
+  const { a, db, engine: original, restart, flushWaitUntil } = repoAgent(t);
+  await original.ensureRoot();
+  await original.harness.submit("hi", { operationId: "run_repo" });
+  await original.harness.wait("run_repo");
+  insertRunRow(a, { id: "run_repo", status: "running", startedAt: Date.now() });
+  db.exec("UPDATE runs SET prompt_pending = 1, baseline_entry_id = 0");
+  const { instance, engine } = await restart();
+  const submit = t.mock.method(engine.harness, "submit");
+  engine.host.prepareGitHubRepos = async () => assert.fail("duplicate clone");
+  await instance.alarm();
+  await flushWaitUntil();
+  assert.equal(submit.mock.callCount(), 0);
+  assert.equal(db.prepare("SELECT prompt_pending FROM runs WHERE id = 'run_repo'").get()!.prompt_pending, 0);
+  assert.equal(engine.host.materializeRunRecord("run_repo").status, "completed");
+});
+
+test("abort on a cold engine never submits a pending prompt", async t => {
+  const { a, db, engine: original, restart, flushWaitUntil } = repoAgent(t);
+  await original.ensureRoot();
+  insertRunRow(a, { id: "run_repo", status: "running", startedAt: Date.now() });
+  db.exec("UPDATE runs SET prompt_pending = 1");
+  const { engine } = await restart();
+  const submit = t.mock.method(engine.harness, "submit");
+  engine.host.prepareGitHubRepos = async () => assert.fail("clone during abort");
+  await engine.abortRuns();
+  await flushWaitUntil();
+  assert.equal(submit.mock.callCount(), 0);
+  assert.equal(engine.host.materializeRunRecord("run_repo").status, "cancelled");
+});
+
+test("legacy runs without a pending marker report a missing Pi record without replay", async t => {
+  const { a, db, engine: original, restart, flushWaitUntil } = repoAgent(t);
+  await original.ensureRoot();
+  insertRunRow(a, { id: "run_repo", status: "running", startedAt: Date.now() });
+  db.exec("ALTER TABLE runs DROP COLUMN prompt_pending");
+  const { instance, engine } = await restart();
+  const submit = t.mock.method(engine.harness, "submit");
+  await instance.alarm();
+  await flushWaitUntil();
+  assert.equal(submit.mock.callCount(), 0);
+  const record = engine.host.materializeRunRecord("run_repo");
+  assert.equal(record.error?.code, "not_found");
+  assert.match(record.error!.message, /Pi has no record/);
 });
