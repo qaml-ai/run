@@ -28,14 +28,17 @@ export function takeGeneration(signal?: AbortSignal) {
 }
 
 /** V2-L42, V2-L44. Pi does not persist partial output. Save its time before an eviction can lose it. */
-export function markFirstOutput(sql: SqlStorage, tracker: Pick<ActiveRunTracker, "runId" | "usage" | "startedAt">,
+export function markFirstOutput(sql: SqlStorage, tracker: Pick<ActiveRunTracker, "runId" | "usage" | "agentSegStartedAt">,
   now = Date.now()): void {
   if (tracker.usage.firstTokenMs !== undefined) return;
+  // V2-L95. Metering already closed every earlier segment, including before a park.
+  const start = tracker.agentSegStartedAt;
+  const activeMs = (tracker.usage.agentMs ?? 0) + (start === null ? 0 : Math.max(0, now - start));
   const [row] = sql.exec<{ ms: number }>(
     `UPDATE runs SET usage_json = json_insert(usage_json, '$.firstTokenMs', ?1)
        WHERE id = ?2 AND status IN ('running', 'input_required')
        RETURNING json_extract(usage_json, '$.firstTokenMs') AS ms`,
-    Math.max(0, now - tracker.startedAt), tracker.runId,
+    activeMs, tracker.runId,
   ).toArray();
   if (row) tracker.usage.firstTokenMs = row.ms;
 }

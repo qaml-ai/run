@@ -492,11 +492,12 @@ export function tmpScratch(
   resolveLineage: NonNullable<CamelFsExecutionEnvOptions["ensureLineage"]>,
   hasLiveVm?: () => boolean,
 ) {
-  const ensureTmpParentDirs = (canonicalPath: string) => {
+  const ensureTmpParentDirs = (canonicalPath: string, includeSelf = false) => {
     const parts = canonicalPath.split("/").filter(Boolean);
     let cur = "";
     const now = Date.now();
-    for (let i = 0; i < parts.length - 1; i++) {
+    if (!includeSelf) parts.pop();
+    for (let i = 0; i < parts.length; i++) {
       cur += `/${parts[i]}`;
       if (!tmpEntries.has(cur)) {
         tmpEntries.set(cur, { kind: "directory", bytes: new Uint8Array(0), mtimeMs: now });
@@ -581,7 +582,16 @@ export function tmpScratch(
       truncated,
     };
   }
-  return { read, write, list, ls, apply, ensureTmpParentDirs };
+  async function remove(cfs: CamelFsClientLike, path: string) {
+    let applied = false;
+    try {
+      applied = await apply(cfs, () => ({ kind: "delete", path: toTmpRelativePath(path) }));
+    } catch (error) {
+      if (extractApiError(error)?.status !== 404) throw error;
+    }
+    return tmpEntries.delete(path) || applied;
+  }
+  return { read, write, list, ls, remove, ensureTmpParentDirs };
 }
 
 function tmpError(error: unknown, path: string) {
@@ -1386,13 +1396,12 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Cam
       }
       if (isTempScratchPath(canonical)) {
         if (canonical === TMP_ROOT) return err(new FileError("is_directory", "'/tmp' is a directory", canonical));
-        let existed = tmpEntries.has(canonical);
+        let existed;
         try {
-          if (await scratch.apply(cfs, () => ({ kind: "delete", path: toTmpRelativePath(canonical) }))) existed = true;
+          existed = await scratch.remove(cfs, canonical);
         } catch (error) {
-          if (extractApiError(error)?.status !== 404) return err(tmpError(error, canonical));
+          return err(tmpError(error, canonical));
         }
-        tmpEntries.delete(canonical);
         if (options?.recursive) {
           const prefix = `${canonical}/`;
           for (const key of [...tmpEntries.keys()]) {

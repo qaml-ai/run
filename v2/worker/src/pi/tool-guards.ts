@@ -2,9 +2,10 @@ import { builtinAllowed } from "../lib/agent-policy.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 import { guestFetch, binaryHint, CHUNK, VM_HEAP, FETCH_BYTES } from "../../../codemode-sandbox/src/guest.ts";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
-import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
+import { CamelFsClient } from "../camelfs.ts";
 import { Buffer } from "node:buffer";
 import { tmpScratch, isTempScratchPath, resolveCamelEnvPath, type TmpScratchEntry } from "./camelfs-env.ts";
+import { normalizeRelPath } from "../camelfs/objects.ts";
 import { createFileWriter } from "./write-repo.ts";
 import { readCapped } from "../lib/reliable.ts";
 import { imageHeader } from "../lib/image-header.ts";
@@ -157,6 +158,8 @@ export interface CodemodeFsGlobalsOptions {
 }
 
 export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): CodemodeGlobal[] {
+  // Match the execution environment's /bot alias for all repository operations.
+  const repoPath = (raw: string) => normalizeRelPath(raw.trim().replace(/^\/bot(?=\/|$)/, "/workspace"), true);
   const writeFile = opts.writeFile ?? createFileWriter();
   const entries = opts.tmpEntries ?? new Map<string, TmpScratchEntry>();
   const scratch = tmpScratch(entries, opts.ensureLineage ?? opts.ensureAgentRepository, opts.hasLiveVmSession);
@@ -210,7 +213,7 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
           } catch { /* binary */ }
           return Buffer.from(bytes).toString("base64");
         }
-        const filePath = normalizeRepoPath(raw);
+        const filePath = repoPath(raw);
         const { lineage, branch } = await opts.ensureAgentRepository();
         const res = await cfs.read(lineage, { at: branch, path: filePath });
         if (tuple[1] === "image" && res.base64) {
@@ -246,7 +249,7 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
           await scratch.write(new CamelFsClient(opts.env, cfg.tenantId), canonical, bytes);
           return { commit: "", tree: "", changed: [canonical], totalBytes: bytes.byteLength };
         }
-        const filePath = normalizeRepoPath(raw);
+        const filePath = repoPath(raw);
         // The lineage refuses it too (every write by this agent is checked there); this names the path first.
         assertWorkspaceWritable(cfg.workspace, { puts: [{ path: filePath }] });
         const { repoId, lineage, branch } = await opts.ensureAgentRepository();
@@ -258,6 +261,62 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
         return JSON.parse(JSON.stringify(out));
       },
     },
+    ...["fs.stat", "fs.mkdir", "fs.unlink", "fs.rm"].map((name): CodemodeGlobal => ({
+      name,
+      spread: true,
+      async execute(rawArgs) {
+        const stat = name === "fs.stat";
+        const mkdir = name === "fs.mkdir";
+        const cfg = assertFilesEnabled(stat ? "read" : "write");
+        const [raw, options] = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
+        if (typeof raw !== "string" || !raw.trim()) throw new Error("path is required");
+        const canonical = resolveCamelEnvPath(raw);
+        const tmp = isTempScratchPath(canonical);
+        const path = tmp ? canonical : repoPath(raw);
+        if (!tmp && !stat) assertWorkspaceWritable(cfg.workspace, mkdir ? { puts: [{ path }] } : { deletes: [path] });
+        const cfs = new CamelFsClient(opts.env, cfg.tenantId);
+        const repo = tmp ? undefined : await opts.ensureAgentRepository();
+        const root = tmp ? "/tmp" : "";
+        // A parent listing includes implicit directories and sizes without reading file contents.
+        async function lookup(target: string) {
+          if (target === root) return { type: "dir", size: 0 };
+          const parent = target.slice(0, Math.max(0, target.lastIndexOf("/")));
+          const listing = repo ? await cfs.ls(repo.lineage, { at: repo.branch, path: parent, recursive: false })
+            : await scratch.ls(cfs, parent, false);
+          const entry = listing.entries.find(e => e.path === target);
+          if (!entry) return;
+          const mtimeMs = tmp ? entries.get(target)?.mtimeMs : undefined;
+          return { type: entry.type, size: entry.size, ...(mtimeMs === undefined ? {} : { mtimeMs }) };
+        }
+        if (mkdir) {
+          let dir = root;
+          for (const part of path.slice(root.length).split("/").filter(Boolean)) {
+            dir = dir ? dir + "/" + part : part;
+            const entry = await lookup(dir);
+            if (!entry) break;
+            if (entry.type !== "dir") throw new Error(`Not a directory: ${dir}`);
+          }
+          // Repo directories appear with their first file. Scratch also tracks empty directories.
+          if (tmp) scratch.ensureTmpParentDirs(path, true);
+          return;
+        }
+        const entry = await lookup(path);
+        if (!entry) {
+          if (!stat && options?.force) return;
+          throw new Error(`Path '${raw}' not found`);
+        }
+        if (stat) return entry;
+        if (entry.type === "dir") throw new Error(`'${raw}' is a directory`);
+        if (!repo) {
+          if (!await scratch.remove(cfs, path) && !options?.force) throw new Error(`Path '${raw}' not found`);
+          return;
+        }
+        await writeFile({
+          cfs, ...repo, agentId: cfg.id, onFilesChanged: opts.onFilesChanged,
+          onRepoCommit: (id, commit) => opts.onRepoCommit(cfg.tenantId, id, commit),
+        }, [path], () => ({ deletes: [path], message: `codemode unlink ${path}` }));
+      },
+    })),
     ...["fs.readdir", "fs.list"].map((name): CodemodeGlobal => ({
       name,
       spread: true,
@@ -271,7 +330,7 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
           return (await scratch.ls(cfs, dir, false)).entries;
         }
         const { lineage, branch } = await opts.ensureAgentRepository();
-        const out = await cfs.ls(lineage, { at: branch, path: dirPath, recursive: false });
+        const out = await cfs.ls(lineage, { at: branch, path: repoPath(dirPath), recursive: false });
         return JSON.parse(JSON.stringify(out.entries));
       },
     })),

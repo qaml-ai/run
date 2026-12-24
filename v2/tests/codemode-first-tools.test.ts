@@ -932,6 +932,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     const result = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
     assert.equal(result.match(/tools\.crm__lookup\(args: .*?Promise<unknown>/g)?.length, 3, result);
     assert.match(systemTextOf(modelBodies[before]!), /JSON results are already parsed/);
+    assert.ok(systemTextOf(modelBodies[before]!).includes('await api("mcp")'));
     assert.match(result, /same.*?true/);
     assert.match(result, /tools\.get_swarm_result\(args:/);
     assert.match(result, /nextCursor/);
@@ -1133,6 +1134,29 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.match(failure, /await formatDateTime/);
     const message = JSON.stringify(modelBodies[before + 2]!.messages?.at(-1));
     assert.match(message, /14:00\|ctx\.agent\(\)\|pattern is not a valid regex.*searched literally/);
+  });
+
+  it("uses timers and file metadata through the sandbox DO and deletes a repo file", async () => {
+    const agent = await putAgent("codemode-stat", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "files"],
+    });
+    const before = modelBodies.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        await new Promise(r => setTimeout(r, 5))
+        await fs.mkdir("/workspace/previews/black2", { recursive: true })
+        const path = "/workspace/previews/black2/movie-test.png"
+        await fs.writeFile(path, "hello")
+        const size = (await fs.stat("/bot/previews/black2/movie-test.png")).size
+        const type = (await fs.stat("previews/black2")).type
+        await fs.unlink(path)
+        return [size, type, (await fs.readdir("previews/black2")).length].join("|")
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Test file helpers")).status, "completed");
+    const message = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    assert.ok(message.includes("5|dir|0"), message);
   });
 
   it("downloads bytes through the sandbox DO and commits both write forms to camelFS", async () => {

@@ -3,6 +3,7 @@
 export const aliasSource = String.raw`
 function exposeTools(adapted, groups, directMcp) {
   const hint = ' Check "name" in tools before calling tools.<name>(args). Use api() discovery for the registered name.'
+  const mcpHint = ' Use await api("mcp") to list MCP tools. Call tools.<name>(args) with the exact registered name. Use api() discovery for other tools.'
   // V2-L60: word order and suffixes can suggest a tool, but aren't safe
   // dispatch rules (delete_list_entries is not a way to list entries).
   const mcp = groups.find(([group]) => group === "mcp")?.[1] ?? []
@@ -90,11 +91,18 @@ function exposeTools(adapted, groups, directMcp) {
         if (direct) throw new TypeError(direct + " is only available as a direct top-level tool call outside codemode. It may wait for user input or approval.")
         if (fn) return fn
         if (names?.length) message = missing + " Did you mean " + names.slice(0, 5).map(name => "tools." + name).join(", ") + "?"
+        if (namespace === "mcp" || (!namespace && (key === "mcp" || key.startsWith("mcp__")))) {
+          throw new TypeError((names?.length ? message : missing) + mcpHint)
+        }
         throw new TypeError(message + hint)
       }
     })
   }
   const aliases = new Map()
+  aliases.set("help", query => {
+    if (typeof query?.runtime === "string") return api(query.runtime.replace(/^env\./, "").toLowerCase())
+    return api(query ?? Object.keys(adapted))
+  })
   for (const key of ["api", "searchTools", "ALL_TOOLS"]) {
     if (key in globalThis) aliases.set(key, globalThis[key])
   }
@@ -107,10 +115,10 @@ function exposeTools(adapted, groups, directMcp) {
         ? members(name.name, name.arguments) : members(name, args)
       // V2-L59: resolve through the property view before discovery or execution.
       members = (name, args) => {
-        if (typeof name !== "string" || !name) throw new TypeError("tools.mcp needs a tool name." + hint)
+        if (typeof name !== "string" || !name) throw new TypeError("tools.mcp needs a tool name." + mcpHint)
         const key = Object.hasOwn(members, name) ? name : name.replace(/^mcp__/, "")
         const fn = view[key]
-        if (typeof fn !== "function" || fn === callMcp) throw new TypeError("tools.mcp." + key + " does not exist." + hint)
+        if (typeof fn !== "function" || fn === callMcp) throw new TypeError("tools.mcp." + key + " does not exist." + mcpHint)
         if (args !== undefined) return fn(args)
         // Pi's own members (including pending servers) use the mcp__ prefix.
         return api(names.find(n => members[n] === fn) ?? "mcp__" + key)

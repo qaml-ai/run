@@ -111,7 +111,7 @@ test("markFirstOutput keeps the first mark and saves it immediately", () => {
   const sql = nodeSqlStorage();
   sql.exec("CREATE TABLE runs (id, status, usage_json); INSERT INTO runs VALUES ('r', 'running', '{}')");
   const saved = () => JSON.parse(sql.exec<{ usage_json: string }>("SELECT usage_json FROM runs").one().usage_json);
-  const tracker = { runId: "r", startedAt: 1_000, usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 } } as Parameters<typeof markFirstOutput>[1];
+  const tracker = { runId: "r", agentSegStartedAt: 1_000, usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 } } as Parameters<typeof markFirstOutput>[1];
   markFirstOutput(sql, tracker, 1_900);
   assert.deepEqual(saved(), { firstTokenMs: 900 });
   markFirstOutput(sql, tracker, 5_000);
@@ -205,4 +205,16 @@ test("the hourly alert pages once when p90 time to first tool is over the thresh
     console.error = original;
   }
   assert.equal(sent.length, 1, "only the over-threshold hour paged");
+});
+
+test("first output excludes parked time without changing metering", () => {
+  const sql = nodeSqlStorage();
+  sql.exec("CREATE TABLE runs (id, status, usage_json); INSERT INTO runs VALUES ('r', 'running', '{}')");
+  const resumed = 28 * 86400000;
+  const tracker = { runId: "r", agentSegStartedAt: resumed,
+    usage: { agentMs: 1571, inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 } } as Parameters<typeof markFirstOutput>[1];
+  markFirstOutput(sql, tracker, resumed + 29);
+  assert.equal(tracker.usage.firstTokenMs, 1600);
+  assert.equal(tracker.usage.agentMs, 1571);
+  sql.db.close();
 });
