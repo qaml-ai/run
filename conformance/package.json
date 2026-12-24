@@ -14,8 +14,8 @@
     "ci": "npm run fetch && npm run run && npm run terraform && npm run check"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "1.20.0",
-    "openai": "7.74.0",
+    "@anthropic-ai/sdk": "1.23.0",
+    "openai": "7.80.0",
     "typescript": "5.9.3"
   }
 }
