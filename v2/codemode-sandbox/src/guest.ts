@@ -18,8 +18,9 @@ image(await tools.read(path));`;
 
 // Only the guarded host binding can issue a request. QuickJS has typed arrays and base64,
 // but no Fetch classes, TextDecoder, sockets or Worker bindings.
-const responseSource = `
+const responseSource = (replayDecodes: number) => `
 (() => {
+  let remaining = ${replayDecodes}
   class Headers extends Map {
     constructor(init = []) {
       super(typeof init[Symbol.iterator] === "function" ? init : Object.entries(init))
@@ -32,7 +33,15 @@ const responseSource = `
     #bytes
     constructor(bytes, type) { this.#bytes = bytes; this.type = type; this.size = bytes.length }
     async arrayBuffer() { return this.#bytes.slice().buffer }
-    async text() { return __decode(this.#bytes.toBase64()) }
+    async text() {
+      // V2-L99. Only replay old calls. Pi saved both the base64 argument and
+      // the decoded text in one delta, even though fetch delivered pages.
+      if (remaining > 0) {
+        remaining--
+        return __decode(this.#bytes.toBase64())
+      }
+      return new TextDecoder().decode(this.#bytes)
+    }
   }
   class Response {
     #bytes
@@ -151,7 +160,7 @@ export function scriptPrefix(files: boolean) {
 // numbers, including scripts with // @options. Pi's globals stay read-only.
 export function scriptWithBytes(
   code: string, web: boolean, files: boolean, groups: [string, string[]][] = [], directMcp: string[] = [],
-  cryptoSeed: number[] | null = newCryptoSeed(),
+  cryptoSeed: number[] | null = newCryptoSeed(), replayDecodes = 0,
 ) {
   return `${scriptPrefix(files)}${code}
 })(...(() => {
@@ -159,7 +168,7 @@ export function scriptWithBytes(
   ${cryptoSeed === null ? "" : cryptoSource(cryptoSeed)}
   ${urlSource}
   ${timerSource}
-  ${web ? responseSource : ""}
+  ${web ? responseSource(replayDecodes) : ""}
   ${aliasSource}
   const adapted = Object.assign(Object.create(null), tools)
   const fileApi = ${files ? fileSource : "undefined"}

@@ -97,6 +97,24 @@ arguments into the execution checkpoint in that same record
 The next open attempted the same write. This is a reproducible trigger for the incident pattern.
 The production events cannot identify the original payload.
 
+## V2-L99 — Large codemode fetch responses
+
+Two production failures followed short scripts calling `fetch()` and
+`res.json()` on roughly 4.7 MB of JSON. In workerd, a 4,700,000-byte ASCII
+fixture reproduced the session error. All 12 `__get` and `__next` page
+deltas succeeded. Then `Blob.text()` sent the whole body back to `__decode`.
+Pi 1.10.0 appended both the base64 argument and the returned text in one
+journal entry (`dist/codemode/codemode.js:610–622,773–790`). The insert into
+`pi_document_revisions` failed with `SQLITE_TOOBIG` on its 10,966,805-byte
+`content` delta, before the script returned. The next prompt succeeded under
+V2-L98. The production events alone cannot confirm the failing statement.
+
+New scripts decode the downloaded bytes inside QuickJS. Only the original
+pages cross the bridge. On resume the guest repeats any previously journaled
+`__decode` calls so Pi can replay their answers in order. The 15 MiB fetch
+limit is unchanged. The decoded text and parsed objects still have to fit
+the script's 32 MiB heap.
+
 ## Recovery and diagnostics
 
 - `pi/harness-host.ts:308–383` waits for the previous close, defers wake

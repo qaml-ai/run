@@ -30,6 +30,7 @@ import {
   memoryAttachmentStore,
 } from "../worker/src/pi/codemode-attachments.ts";
 import { mockCodemodeLookup } from "../worker/src/pi/mock-codemode.ts";
+import { FETCH_BYTES } from "../codemode-sandbox/src/guest.ts";
 import { DIRECT_MODEL_TOOL_NAMES } from "../worker/src/pi/workflow-guards.ts";
 
 const ADMIN_SECRET = "test-admin-secret-codemode-first";
@@ -585,6 +586,11 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       export { default } from ${fixture};
       const original = globalThis.fetch;
       globalThis.fetch = (input, init) => {
+        if (String(input).startsWith("https://example.org/features/")) {
+          const size = Number(String(input).split("/").pop());
+          const start = '{"features":[{"name":"', end = '"},{"name":"end"}]}';
+          return Promise.resolve(new Response(start + "x".repeat(size - start.length - end.length) + end));
+        }
         for (const status of [403, 429]) {
           if (String(input) === "https://example.org/" + status) {
             return Promise.resolve(Response.json({message: "blocked".repeat(6000)}, {status}));
@@ -848,6 +854,36 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.match(failure, /store\(\) changes made during this failed script were discarded/);
     assert.match(JSON.stringify(modelBodies[before + 2]!.messages?.at(-1)), /Missing store\(\) key\(s\): \\"photos\\"/);
   });
+
+  // V2-L99. Real workerd SQLite rejected the __decode journal delta before
+  // the model could see even this tiny result. Also exercise concurrent GETs.
+  for (const sizes of [[4_700_000], [4_700_000, 4_700_000], [FETCH_BYTES]]) {
+    it(`parses large fetch JSON (${sizes.join(" + ")} bytes) and accepts another prompt`, async () => {
+      const agent = await putAgent("large-fetch-" + sizes.join("-"), {
+        model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "web_fetch"],
+      });
+      const before = modelBodies.length;
+      scriptedReplies.push(
+        [{ type: "tool_use", name: "codemode", input: { code: `
+          const counts = await Promise.all(${JSON.stringify(sizes)}.map(async size => {
+            const res = await fetch("https://example.org/features/" + size);
+            const d = await res.json();
+            return [res.status, d.features.length, d.features[0].name.length, d.features[1].name].join("|");
+          }));
+          return counts.join(",");
+        ` } }],
+      );
+      const run = await agent.run("Check the feature count", { throwOnError: false });
+      assert.equal(run.status, "completed", JSON.stringify(run.error));
+      const result = JSON.stringify(modelBodies[before + 1]?.messages?.at(-1));
+      const overhead = JSON.stringify({ features: [{ name: "" }, { name: "end" }] }).length;
+      assert.ok(result.includes(sizes.map(n => `200|2|${n - overhead}|end`).join(",")), result.slice(0, 1000));
+      scriptedReplies.push([{ type: "text", text: "Still here" }]);
+      const next = await agent.run("Next prompt");
+      assert.equal(next.status, "completed");
+      assert.equal(next.text, "Still here");
+    });
+  }
 
   it("only hints at available scrapers on raw fetch denials", async t => {
     const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "fetch-hints", initialCreditsUsd: 5 });
