@@ -21,6 +21,10 @@ image(await tools.read(path));`;
 const responseSource = `
 (() => {
   class Headers extends Map {
+    constructor(init = []) {
+      super(typeof init[Symbol.iterator] === "function" ? init : Object.entries(init))
+    }
+    set(key, value) { return super.set(key.toLowerCase(), String(value)) }
     get(key) { return super.get(key.toLowerCase()) ?? null }
     has(key) { return super.has(key.toLowerCase()) }
   }
@@ -32,15 +36,29 @@ const responseSource = `
   }
   class Response {
     #bytes
-    constructor(meta, bytes) {
-      this.#bytes = bytes
-      this.url = meta.url
-      this.status = meta.status
-      this.statusText = meta.statusText
-      if (meta.hint) this.hint = meta.hint
-      this.ok = meta.status >= 200 && meta.status < 300
-      this.headers = new Headers(meta.headers.map(([key, value]) => [key.toLowerCase(), value]))
+    constructor(body = null, init = {}, fetched = false) {
+      this.url = fetched ? init.url : ""
+      this.status = init.status ?? 200
+      this.statusText = init.statusText ?? ""
+      if (fetched && init.hint) this.hint = init.hint
+      this.ok = this.status >= 200 && this.status < 300
+      this.headers = new Headers(init.headers)
+      if (fetched) this.#bytes = body
+      else if (body instanceof ArrayBuffer) this.#bytes = new Uint8Array(body.slice(0))
+      else if (ArrayBuffer.isView(body)) this.#bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice()
+      else {
+        this.#bytes = new TextEncoder().encode(body == null ? "" : String(body))
+        if (body != null && !this.headers.has("content-type")) this.headers.set("content-type", "text/plain;charset=UTF-8")
+      }
     }
+    static json(data, init = {}) {
+      const body = JSON.stringify(data)
+      if (body === undefined) throw new TypeError("Data is not JSON serializable")
+      const headers = new Headers(init.headers)
+      if (!headers.has("content-type")) headers.set("content-type", "application/json")
+      return new Response(body, {...init, headers})
+    }
+    static error() { return new Response(null, {status: 0}) }
     get bodyUsed() { return !this.#bytes }
     async arrayBuffer() {
       if (this.bodyUsed) throw new TypeError("Body already consumed")
@@ -60,7 +78,7 @@ const responseSource = `
       const bytes = new Uint8Array(meta.size)
       bytes.setFromBase64(meta.data)
       for (let i = ${CHUNK}; i < meta.size; i += ${CHUNK}) bytes.subarray(i).setFromBase64(await __next(meta.id))
-      response = new Response(meta, bytes)
+      response = new Response(bytes, meta, true)
       return response
     } finally {
       if (!response) await __discard(meta.id)
@@ -68,6 +86,38 @@ const responseSource = `
   }
   Object.assign(globalThis, {fetch, Response, Headers, Blob})
 })();
+`;
+
+// V2-L94. Older parked scripts have no timer binding in their saved globals.
+// Each tick waits for a journaled host result, including during replay.
+const timerSource = `
+if (typeof __timer === "function") {
+  let next = 0
+  const active = new Set()
+  function schedule(repeat, callback, delay = 0, ...args) {
+    if (typeof callback !== "function") throw new TypeError("Expected a timer callback")
+    const ms = Math.max(0, Number(delay) || 0)
+    const id = ++next
+    active.add(id)
+    function tick() {
+      __timer({id, ms}).then(() => {
+        if (!active.has(id)) return
+        if (!repeat) active.delete(id)
+        callback(...args)
+        if (repeat && active.has(id)) tick()
+      })
+    }
+    tick()
+    return id
+  }
+  function clear(id) {
+    if (active.delete(id)) __timer({id})
+  }
+  Object.assign(globalThis, {
+    setTimeout: schedule.bind(null, false), setInterval: schedule.bind(null, true),
+    clearTimeout: clear, clearInterval: clear
+  })
+}
 `;
 
 // Pi freezes the tool and fs namespaces. Adapt script arguments before Pi serializes
@@ -108,6 +158,7 @@ export function scriptWithBytes(
   ${codecSource}
   ${cryptoSeed === null ? "" : cryptoSource(cryptoSeed)}
   ${urlSource}
+  ${timerSource}
   ${web ? responseSource : ""}
   ${aliasSource}
   const adapted = Object.assign(Object.create(null), tools)

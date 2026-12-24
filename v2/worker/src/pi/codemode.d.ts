@@ -45,6 +45,8 @@ export declare namespace camelrun {
  * Routing is automatic. Network and domain limits apply to input URLs, redirects and returned links.
  */
 export declare namespace tools {
+  /** Discovery alias for api() when no tool named help is registered. */
+  function help(query?: string | Record<string, unknown>): Promise<string>;
   /** Describe an MCP tool by its full name or an unambiguous short name. */
   function mcp(name: string): Promise<string>;
   /** Run the tool. Pass {} for a tool without parameters. */
@@ -98,6 +100,11 @@ export declare namespace tools {
  * image(await tools.read(path));
  */
 export declare function fetch(url: string | URL): Promise<CodemodeResponse>;
+export declare const Response: {
+  new(body?: string | ArrayBuffer | Uint8Array | null, init?: ResponseInit): CodemodeResponse;
+  json(data: unknown, init?: ResponseInit): CodemodeResponse;
+  error(): CodemodeResponse;
+};
 export interface CodemodeResponse extends Pick<Response, "ok" | "status" | "statusText" | "url" | "bodyUsed" | "arrayBuffer" | "text" | "json"> {
   readonly hint?: string;
   readonly headers: Pick<Headers, "get" | "has" | "entries" | "keys" | "values" | typeof Symbol.iterator>;
@@ -106,6 +113,11 @@ export interface CodemodeResponse extends Pick<Response, "ok" | "status" | "stat
 export declare namespace fs {
   type Content = string | Uint8Array | ArrayBuffer;
   function writeFile(path: string, content: Content): Promise<import("../camelfs.ts").CamelFsWriteResponse>;
+  function stat(path: string): Promise<{ type: "file" | "dir" | "symlink"; size: number; mtimeMs?: number }>;
+  /** Repo directories appear with their first file. */
+  function mkdir(path: string, options?: { recursive?: boolean }): Promise<void>;
+  function unlink(path: string, options?: { force?: boolean }): Promise<void>;
+  const rm: typeof unlink;
   /** For a missing repo file, check the parent with await fs.readdir("uploads/web") or await fs.readdir("") for the root. */
   function readFile(path: string): Promise<string>;
   /** Immediate children, including live bash scratch files under /tmp. */

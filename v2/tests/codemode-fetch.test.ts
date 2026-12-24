@@ -113,7 +113,7 @@ test("caught QuickJS allocation failures release undelivered pages for the next 
 });
 
 test("host file globals enforce current allowlists and approvals before staging or touching camelFS", async () => {
-  let policy: { builtinTools?: string[]; approvalRequired?: string[] } = {};
+  let policy: { builtinTools?: string[]; approvalRequired?: string[]; workspace?: { readOnly: boolean } } = {};
   let repoCalls = 0;
   const globals = createCodemodeFsGlobals({
     env: {} as never,
@@ -131,10 +131,14 @@ test("host file globals enforce current allowlists and approvals before staging 
     for (const content of ["text", new Uint8Array([1]), new ArrayBuffer(1), { base64: "AQ==" }, { id, base64: "AQ==" }]) {
       await assert.rejects(call("fs.writeFile", ["a", content]), denied);
     }
+    for (const name of ["fs.unlink", "fs.rm", "fs.mkdir"]) await assert.rejects(call(name, ["a"]), denied);
+    await assert.rejects(call("fs.stat", ["a"]), approval ? /tools\.read/ : /builtinTools/);
     await assert.rejects(call("fs.readFile", ["a"]), approval ? /tools\.read/ : /builtinTools/);
     await assert.rejects(call("fs.readdir", [""]), approval ? /tools\.list_files/ : /builtinTools/);
     await assert.rejects(call("fs.list", ["/tmp"]), approval ? /tools\.list_files/ : /builtinTools/);
   }
+  policy = { workspace: { readOnly: true } };
+  for (const name of ["fs.mkdir", "fs.unlink", "fs.rm"]) await assert.rejects(call(name, ["a"]), /workspace_read_only/);
   policy = { builtinTools: ["write"], approvalRequired: ["*", "!write"] };
   await assert.rejects(call("__part", { data: data.slice(1) + "=" }), /Invalid upload/);
   for (const base64 of [42, "%%%", "AR==", data + "AAAA"]) {
@@ -387,4 +391,69 @@ test("list_files applies globs to recursive /tmp listings and reports truncation
   assert.deepEqual(JSON.parse(block.text), {
     entries: [{ path: "/tmp/build/out/result.txt", type: "file", size: 3 }], truncated: true,
   });
+});
+
+test("web guest builds mock responses", async t => {
+  const vm = new CodemodeSandbox({
+    globals: fetchGlobals(async () => ({})).map(g => ({ ...g, execute: (args: unknown) => g.execute(args, {} as never, {} as never) })),
+  });
+  t.after(() => vm.close());
+  const result = await vm.execute(scriptWithBytes(`
+    const r = Response.json(["雪"], {status: 201, headers: {"X-Test":"yes"}})
+    return [r.status, r.ok, r.headers.get("Content-Type"), r.headers.get("x-test"), await r.json(), r.bodyUsed,
+      await new Response("hello").text(), Response.error().ok]
+  `, true, false));
+  assert.deepEqual(result.ok ? result.value : result.error, [201, true, "application/json", "yes", ["雪"], true, "hello", false]);
+});
+
+test("codemode stat, mkdir and file-only deletion use lineage and scratch", async t => {
+  const changes: string[][] = [];
+  const commits: string[] = [];
+  let exists = true;
+  const lineage = {
+    ls({ path }: { path: string }) {
+      return { entries: !exists ? [] : path === "uploads"
+        ? [{ path: "uploads/photo", type: "file", size: 8 }]
+        : [{ path: "uploads", type: "dir", size: 0 }] };
+    },
+    write({ deletes }: CamelFsWriteRequest) {
+      assert.deepEqual(deletes, ["uploads/photo"]);
+      exists = false;
+      return { changed: deletes, commit: "deleted" };
+    },
+  };
+  const globals = createCodemodeFsGlobals({
+    env: { CAMELFS_BACKEND: "cloudflare", CAMELFS_LINEAGE_DO: { idFromName: String, get: () => lineage } } as never,
+    getConfig: () => ({ builtins: ["files"] }) as never,
+    ensureAgentRepository: async () => ({ lineage: "repo", branch: "main", repoId: "repo" }),
+    onFilesChanged(paths) { changes.push(paths); }, async onRepoCommit(_, __, commit) { commits.push(commit); },
+  });
+  const vm = new CodemodeSandbox({
+    globals: globals.map(g => ({ ...g, execute: (args: unknown) => g.execute(args, {} as never, {} as never) })),
+  });
+  t.after(() => vm.close());
+  const result = await vm.execute(scriptWithBytes(`
+    await fs.mkdir("/workspace/previews/black2", { recursive: true })
+    await fs.mkdir("/tmp/new")
+    const dir = await fs.stat("/tmp/new")
+    await fs.writeFile("/tmp/new/f", "雪")
+    const scratch = await fs.stat("/tmp/new/f")
+    const file = await fs.stat("/bot/uploads/photo")
+    const repo = await fs.stat("/workspace/uploads")
+    const errors = []
+    for (const op of [() => fs.unlink("uploads"), () => fs.mkdir("uploads/photo/sub")]) {
+      try { await op() } catch (e) { errors.push(e.message) }
+    }
+    await fs.unlink("/workspace/uploads/photo")
+    await fs.rm("/tmp/new/f")
+    for (const path of ["uploads/photo", "/tmp/new/f"]) {
+      await fs.unlink(path, { force: true })
+      try { await fs.unlink(path) } catch (e) { errors.push(e.message) }
+      try { await fs.stat(path) } catch (e) { errors.push(e.message) }
+    }
+    return [file, repo.type, dir.type, scratch.size, scratch.mtimeMs > 0, errors.length]
+  `, false, true));
+  assert.deepEqual(result.ok ? result.value : result.error, [{ type: "file", size: 8 }, "dir", "dir", 3, true, 6]);
+  assert.deepEqual(changes, [["uploads/photo"]]);
+  assert.deepEqual(commits, ["deleted"]);
 });

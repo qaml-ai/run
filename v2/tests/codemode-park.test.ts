@@ -589,7 +589,7 @@ test("codemode parks at $0 on requiresApproval (beforeTool gate) and runs tool o
   const sub = await root.submit(
     {
       type: "input",
-      content: `[CALL:codemode ${JSON.stringify({ code: 'return await tools.deploy({ target: "prod-eu" });' })}] done`,
+      content: `[CALL:codemode ${JSON.stringify({ code: 'await new Promise(r => setTimeout(r, 5)); return await tools.deploy({ target: "prod-eu" });' })}] done`,
     },
     BACKGROUND_CONTEXT,
   );
@@ -1638,4 +1638,22 @@ test("codemode park handles cancel while parked, try/catch around parked call, c
       `worker/src/${rel} must never wrap codemode (invalid_park)`,
     );
   }
+});
+
+test("codemode timers fire, cancel and stop with the script", async t => {
+  const { run } = await hintHarness(t);
+  const result = await run(`
+    let n = 0
+    clearTimeout(setTimeout(() => n++, 1))
+    await new Promise(resolve => setTimeout(resolve, 10))
+    await new Promise(resolve => {
+      const id = setInterval(() => { if (++n === 2) { clearInterval(id); resolve() } }, 5)
+    })
+    setInterval(() => n++, 60000)
+    return "ticks=" + n
+  `);
+  assert.match(result.text, /ticks=2/);
+  const expired = await run('// @options: {"timeout_ms": 120}\nawait new Promise(r => setTimeout(r, 60000))');
+  assert.ok(expired.isError);
+  assert.match(expired.text, /active execution time limit/);
 });

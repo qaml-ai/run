@@ -297,3 +297,13 @@ test("formatDateTime uses IANA DST transitions and reports unsupported zones and
   const failure = rewriteCodemodeFailureOutput({ isError: true, output: [{ type: "text", text: missing.error.message }] });
   assert.match(JSON.stringify(failure), /await formatDateTime/);
 });
+
+test("MCP placeholders point to discovery and legacy help uses api unless registered", async t => {
+  const { value, calls } = sandbox(t, [["mcp", ["bot__list_bots"]]]);
+  for (const expr of ["tools.mcp__whatever", "tools.mcp__", "tools.mcp({})", 'tools.mcp("whatever")']) {
+    assert.match(String(await value(`try { await ${expr} } catch(e) { return e.message }`)), /await api\("mcp"\)/);
+  }
+  assert.deepEqual(await value('return [await tools.help("communication"), await tools.help({runtime:"env.BROWSER"})]'), ["api", "api"]);
+  assert.deepEqual(calls, [["api", ["communication"]], ["api", ["browser"]]]);
+  assert.equal(await sandbox(t, [["repo", ["help"]]]).value("return await tools.help({})"), "help");
+});

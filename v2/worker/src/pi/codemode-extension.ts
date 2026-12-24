@@ -185,7 +185,7 @@ export function createCamelRunCodemodeExtension(
             "\nStore at most 262,144 characters of JSON per value, store only extracted data. Changes commit only if the script succeeds." +
             " Escape backticks in template literals and avoid shadowing globals like text()." +
             " Use crypto.randomUUID() or crypto.getRandomValues(integerArray). No crypto.subtle." +
-            " No Node, raw network or timers. See enabled fetch and file helpers in the system prompt. " + DATE_HINT,
+            " No Node or raw network. setTimeout and setInterval count against the script timeout. Clear intervals before waiting for input. See enabled fetch and file helpers in the system prompt. " + DATE_HINT,
           execute: (args, api, context) =>
             executeParkableCodemode(args as CodemodeToolInput, api, context, {
               sandbox,
@@ -730,7 +730,30 @@ async function executeParkableCodemode(
   attachLiveWatch();
   await liveWatchPromise;
 
-  const baseTool = createCodemodeTool({ sandbox: instrumentedSandbox, ...opts.baseToolOptions });
+  // Timer calls use the same journal and active deadline as other globals.
+  // Clearing a wait must settle it too, or the park barrier stays blocked.
+  const timers = new Map<number, () => void>();
+  const timer: CodemodeGlobal = {
+    name: "__timer",
+    async execute(args) {
+      const { id, ms } = args as { id: number; ms?: number };
+      if (!Number.isSafeInteger(id)) throw new TypeError("Invalid timer id");
+      timers.get(id)?.();
+      if (finished || ms === undefined) return undefined;
+      await new Promise<void>(resolve => {
+        const done = () => {
+          clearTimeout(handle);
+          timers.delete(id);
+          resolve();
+        };
+        const handle = setTimeout(done, Math.min(ms, remainingActiveMs));
+        timers.set(id, done);
+      });
+      return undefined;
+    },
+  };
+  const baseTool = createCodemodeTool({ sandbox: instrumentedSandbox, ...opts.baseToolOptions,
+    globals: [...(opts.baseToolOptions.globals ?? []), timer] });
   try {
     const result = await baseTool.execute(sanitizedArgs, wrappedApi, innerContext);
     return finish(result);
@@ -767,6 +790,7 @@ async function executeParkableCodemode(
   } finally {
     finished = true;
     clearTimeout(activeTimer);
+    for (const cancel of timers.values()) cancel();
     clearFallbackTimer();
     // Release unread pages even if QuickJS could not decode __get or called it directly.
     innerController.abort();
@@ -810,10 +834,10 @@ export function gateCodemodeSection<T extends PromptSection>(
       const files = callable.has("write") && globals.some(g => g.name === "fs.writeFile");
       const web = webInstructions(callable, globals.some(g => g.name === "__get"), files);
       const mcp = extensions.some(ext => ext.namespace?.name === "mcp") &&
-        "MCP JSON results are already parsed. Other text stays a string.";
+        'Use await api("mcp") to list MCP tools. Call tools.<name>(args) with the exact registered name. Do not guess a prefix. MCP JSON results are already parsed. Other text stays a string.';
       const reads = callable.has("read") && callable.has("list_files") &&
-        'Missing file? Check await fs.readdir(parent) (root: "") or await tools.list_files({path: parent, recursive: false, at}) for the same revision.';
-      const writes = files && "fs.writeFile(path, content) and tools.write({path, content}) accept string, Uint8Array or ArrayBuffer. Await writes to a writable workspace path (/tmp is ephemeral scratch shared with bash while the VM runs; save persistent files under /workspace). For approval use tools.write with text.";
+        'Use await fs.stat(path) for type and size. Missing file? Check await fs.readdir(parent) (root: "") or await tools.list_files({path: parent, recursive: false, at}) for the same revision.';
+      const writes = files && "fs.writeFile(path, content) and tools.write({path, content}) accept string, Uint8Array or ArrayBuffer. Use await fs.unlink(path) or await fs.mkdir(path) (repo directories appear with their first file). Await writes to a writable workspace path (/tmp is ephemeral scratch shared with bash while the VM runs; save persistent files under /workspace). For approval use tools.write with text.";
       const children = ["delegate", "spawn_agent", "wait_agent", "map_agents", "run_agents", "run_workflow"].some(name => callable.has(name))
         && 'New workers inherit the host repo on refs/heads/sub/<slug> by default (branch: "none" opts out). After spawn_agent, keep working in parallel. Call wait_agent before reading or merging. Repeat on timedOut. Once completed, re-read at headCommit. Where supported, collect copies matches by blob hash to collected/<child>/... or collectTo before ephemeral cleanup.';
       if (!extraction && !reference && !web && !mcp && !reads && !writes && !children) return rendered;
