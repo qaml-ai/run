@@ -5,11 +5,11 @@ import { NO_ERROR_DETAILS } from "./responses-failure.ts";
 
 function rejected(message: AssistantMessage): boolean {
   if (message.stopReason !== "error") return false;
-  if (message.rawStopReason === "content_filter" || classifyProviderError(message.errorMessage) === "content_filter") return true;
-  // Pre-fix Azure entries have no filter verdict. Exclude the observed opaque
-  // failure shape from replay without labelling it a confirmed policy block.
-  return message.provider === "azure" && message.errorMessage?.startsWith(NO_ERROR_DETAILS) === true
-    && message.errorMessage.includes("status failed, 1 output items");
+  if (message.rawStopReason === "content_filter" || message.rawStopReason === "incomplete.content_filter" ||
+      message.rawStopReason === "refusal" || classifyProviderError(message.errorMessage) === "content_filter") return true;
+  // V2-L102. The Pi fallback identifies response.failed. The optional diagnostic
+  // suffix (including output count) is neither a stable key nor a policy verdict.
+  return message.provider === "azure" && message.errorMessage?.startsWith(NO_ERROR_DETAILS) === true;
 }
 
 /**

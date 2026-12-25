@@ -1059,11 +1059,15 @@ const POISONED_IMAGE_ERROR_RE =
   /\b(?:content_filter|content_management_policy|ResponsibleAIPolicyViolation|jailbreak|prohibited_content|image_parse_error|invalid_image|invalid_image_format|unsupported_image|invalid_prompt|data_inspection_failed)\b|invalid prompt|content (?:management )?policy|safety (?:policy|system|filter|reasons)|usage policy|inappropriate content|policy violation|could not process image|unable to process (?:the )?image|unsupported (?:provider )?image|corrupt(?:ed)? image|malformed image|image (?:is )?(?:invalid|corrupt|too large|exceeds)|invalid (?:stored )?image|filtered due to the prompt|missing image object|image (?:size changed|length mismatch|marker too large|key outside request scope)|conflicting image sizes|unable to read the Codex image request body/i;
 
 export function isPoisonedImageError(errorMessage: string | undefined): boolean {
-  return Boolean(errorMessage && POISONED_IMAGE_ERROR_RE.test(errorMessage));
+  // The Responses summary can include a negative or annotation-only jailbreak
+  // result. A policy failure already has an explicit content_filter label.
+  return Boolean(errorMessage && POISONED_IMAGE_ERROR_RE.test(
+    errorMessage.replace(/\bjailbreak (?=(?:blocked|filtered|detected|severity|action)=)/g, ""),
+  ));
 }
 
 const NON_IMAGE_REQUEST_ERROR_RE =
-  /\b(?:context_length_exceeded|invalid_api_key|unauthorized|overloaded|invalid_function_parameters|tool_use_id|401|403|429|500|502|503|504)\b|maximum context length|too many tokens|prompt is too long|max_(?:tokens|output_tokens|completion_tokens)|rate[_ ]limit|quota|function\.parameters|invalid (?:tool |function )?schema/i;
+  /\b(?:context_length_exceeded|invalid_api_key|unauthorized|authentication_error|permission_denied|model_not_found|overloaded|server_error|internal_error|service_unavailable|timeout|request_timeout|vector_store_timeout|invalid_function_parameters|tool_use_id|401|403|429|500|502|503|504)\b|maximum context length|too many tokens|prompt is too long|max_(?:tokens|output_tokens|completion_tokens)|rate[_ ]limit|quota|function\.parameters|invalid (?:tool |function )?schema/i;
 
 /** A generic client rejection is only evidence after a successful image-free retry. */
 const OPAQUE_PROVIDER_REJECTION_RE =
@@ -1735,9 +1739,13 @@ export function wrapStreamsWithOverrides(
             }));
           }
           if (failure && failedResponseEvent !== undefined) restoreFailedUsage(failure.error, failedResponseEvent, attemptModel);
-          if (failure?.reason === "error" && failedResponseEvent && !turnAbort.signal.aborted) {
-            const detail = formatResponseFailure(failedResponseEvent, failure.error);
-            if (detail) failure.error.errorMessage = detail;
+          // Pi maps incomplete.max_output_tokens to length. Don't continue a
+          // refusal, even when the provider also reported an output limit.
+          const terminal = failure?.error ?? finalMsg;
+          if (failedResponseEvent && !turnAbort.signal.aborted &&
+              (terminal?.stopReason === "error" || terminal?.stopReason === "length")) {
+            const detail = formatResponseFailure(failedResponseEvent, terminal);
+            if (detail) failure = { type: "error", reason: "error", error: { ...terminal, stopReason: "error", errorMessage: detail } };
             if (detail?.startsWith(NO_ERROR_DETAILS)) console.warn(JSON.stringify({
               event: "model_response_failed_without_error",
               tenantId: imageStorage.tenantId,

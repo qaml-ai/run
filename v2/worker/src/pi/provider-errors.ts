@@ -40,6 +40,8 @@ export function scrubProviderError(message: string, max = PROVIDER_ERROR_MAX_CHA
 /** The subtype of a provider error message, when it is recognisable. */
 export function classifyProviderError(message: string | undefined): ProviderErrorKind | undefined {
   if (!message) return undefined;
+  // The Responses verdict takes precedence over codes in its diagnostic suffix.
+  if (message.startsWith("Provider content_filter (")) return "content_filter";
   if (
     /reasoning[^.]{0,60}\b(mandatory|required|cannot be disabled)/i.test(message) ||
     /reasoning[._ ]effort[^.]{0,80}(does not support|not supported|unsupported)[^.]{0,40}none/i.test(message) ||
