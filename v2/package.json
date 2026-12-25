@@ -27,7 +27,7 @@
     "@earendil-works/pi-codemode": "^1.10.0",
     "@earendil-works/pi-durable": "^1.10.0",
     "@earendil-works/pi-mcp": "^1.10.0",
-    "@earendil-works/pi-schema": "^1.10.0",
+    "@earendil-works/pi-schema": "file:vendor/pi-schema/pi-schema.tgz",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@resvg/resvg-wasm": "2.6.2",
     "bidi-js": "1.1.0",
