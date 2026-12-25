@@ -291,6 +291,52 @@ test("filtered turns stay out of generation, both compaction requests and the su
   assert.doesNotMatch(hint, /flagged|partial answer/);
 });
 
+test("opaque Azure failures with any suffix stay out of generation, summaries and history hints", async t => {
+  const fx = fixture({
+    rejectPrefix: true,
+    billing: { compactionHint: entries => compactionHistoryHint(docsFromEntries(entries, new Map(), null).docs) },
+  });
+  const harness = await openHarness(fx);
+  t.after(() => harness.close(BG));
+  const conv = await harness.root(BG, {
+    agent: { model: { provider: MODEL.provider, modelId: MODEL.id }, tools: [fx.dump] },
+    init: async (tx, id) => {
+      const user = (content: string) => tx.appendEntry(UserEntry, id, { model: [{ role: "user", content, timestamp: 1 }] });
+      const assistant = (message: AssistantMessage) => tx.appendEntry(AssistantEntry, id, { model: [message] });
+      const opaque = "Unknown error (no error details in response)";
+      await user("other provider");
+      await assistant(reply([], "error", 0, opaque));
+      await user("normal Azure error");
+      await assistant({ ...reply([], "error", 0, "server_error"), provider: "azure", rawStopReason: "failed" });
+      await user("discard raw rejection");
+      await assistant({ ...reply([], "error", 0), provider: "azure", rawStopReason: "incomplete.content_filter" });
+      for (const suffix of ["", " (status failed, 0 output items)", " (status failed, 2 output items)",
+        " (status failed, 1 output items, source=prompt, blocked=false, hate filtered=false severity=safe)"]) {
+        await user("discard " + suffix);
+        await assistant({ ...reply([], "error", 0, opaque + suffix), provider: "azure" });
+      }
+      await user("discard tool round");
+      await assistant(reply([{ type: "toolCall", id: "discard_call", name: "dump", arguments: {} }], "toolUse", 1));
+      await tx.appendEntry(ToolResultEntry, id, { data: { diagnostics: [] }, model: [{
+        role: "toolResult", toolCallId: "discard_call", toolName: "dump", timestamp: 1, isError: false,
+        content: [{ type: "text", text: "discard result" }],
+      }] });
+      await assistant({ ...reply([], "error", 0, opaque + " (output=[reasoning])"), provider: "azure" });
+    },
+  });
+  assert.equal((await (await conv.submit({ type: "input", content: "next" }, BG)).wait(BG)).status, "done");
+  await conv.configure({ compaction: { enabled: true, keepRecentTokens: 1 } }, BG);
+  await harness.waitForTask(await conv.compact(undefined, BG), BG);
+  assert.deepEqual(fx.calls.map(c => c.kind), ["generation", "prefix", "summary"]);
+  for (const call of fx.calls) {
+    assert.match(JSON.stringify(call.context.messages), /other provider.*normal Azure error/);
+    assert.doesNotMatch(JSON.stringify(call.context.messages), /discard/);
+  }
+  const hint = text((await conv.context(BG)).head?.model?.[0]?.content);
+  assert.match(hint, /other provider/);
+  assert.doesNotMatch(hint, /discard/);
+});
+
 test("replay uses the last attempt, preserves unrelated inputs and follows Pi's tool result ordering", async t => {
   const fx = fixture();
   const harness = await openHarness(fx);

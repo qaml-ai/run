@@ -9,6 +9,7 @@ import * as chat from "@earendil-works/pi-ai/api/openai-completions";
 import * as responses from "@earendil-works/pi-ai/api/openai-responses";
 import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
+import { sanitizeAnalyticsError } from "../worker/src/analytics.ts";
 import { normalizeError } from "../worker/src/observability/error-normalizer.ts";
 import { isEmptyAtOutputLimit, lengthContinuationMessage } from "../worker/src/pi/length-guard.ts";
 import { createProviderRequestHook, isPoisonedImageError, isRetryableWithoutImagesError, responseCost, wrapStreamsWithOverrides } from "../worker/src/pi/models.ts";
@@ -140,6 +141,173 @@ test("Azure exposes a blocked completion without copying free text or arbitrary 
   assert.match(detail, /completion.*blocked=true.*violence.*filtered=true.*severity=high/);
   assert.match(detail, /prompt.*blocked=false/);
   assert.doesNotMatch(detail, /unknown error|private/i);
+});
+
+test("Azure detects policy signals across all filter entries, including nested verdicts", async () => {
+  for (const [name, result] of Object.entries({
+    jailbreak: { filtered: false, detected: true, action: "annotate" },
+    indirect_attack: { detected: true },
+    protected_material_text: { detected: true },
+    protected_material_code: { detected: true, citation: { URL: "private citation" } },
+    profanity: { detected: true },
+    task_adherence: { detected: true },
+    ungrounded_material: { detected: true },
+    ungroundedness: { detected: true },
+    custom_blocklists: { details: [{ id: "private list", filtered: true }] },
+    custom_topics: { details: [{ id: "private topic", detected: true }] },
+    personally_identifiable_information: { sub_categories: [{ sub_category: "private name", detected: true }] },
+  })) {
+    const { message } = await replay("azure", [{ type: "response.failed", response: {
+      id: "resp_detect", status: "failed", error: null, output: [{ type: "reasoning", status: "completed" }],
+      content_filters: [
+        { source_type: "prompt", blocked: false, content_filter_results: { hate: { filtered: false, severity: "safe" } } },
+        { source_type: "completion", blocked: false, content_filter_results: { [name]: result } },
+      ],
+    } }]);
+    const detail = message.errorMessage!;
+    assert.equal(classifyProviderError(detail), "content_filter", name + " " + detail);
+    assert.match(detail, new RegExp(`source=completion.*${name} .*(detected|filtered)=true`));
+    if (name === "jailbreak") assert.match(detail, /filtered=false detected=true action=annotate/);
+    assert.match(detail, /source=prompt, blocked=false/);
+    assert.doesNotMatch(detail, /private/);
+    assert.equal(isRetryableAssistantError(message), false);
+  }
+});
+
+test("Azure reports safe structure and counts without turning negative detections or token counts into retries", async () => {
+  const { message } = await replay("azure", [{ type: "response.failed", response: {
+    id: "resp_blank", status: "failed", error: null, instructions: "private instructions", input: "private prompt",
+    output: [
+      { type: "reasoning", status: "completed", summary: ["private summary"], encrypted_content: "private reasoning" },
+      { type: "message", status: "incomplete", content: [{ type: "output_text", text: "private output" }] },
+      { type: "function_call", status: "failed", name: "private tool", arguments: "private args" },
+    ],
+    usage: { input_tokens: 503, output_tokens: 429, total_tokens: 932,
+      input_tokens_details: { cached_tokens: 401 }, output_tokens_details: { reasoning_tokens: 402 } },
+    content_filters: [{ source_type: "prompt", blocked: false, content_filter_results: {
+      jailbreak: { filtered: false, detected: false, action: "private action" },
+      violence: { filtered: false, severity: "safe" },
+    } }],
+  } }]);
+  const detail = message.errorMessage!;
+  assert.match(detail, /^Unknown error .*output=\[reasoning:completed,message:incomplete,function_call:failed\]/);
+  assert.match(detail, /output_text/);
+  assert.match(detail, /input=503t.*output=429t.*total=932t.*cached=401t.*reasoning=402t/);
+  assert.match(detail, /jailbreak filtered=false detected=false/);
+  assert.doesNotMatch(detail, /private/);
+  assert.equal(classifyProviderError(detail), undefined);
+  assert.equal(isPoisonedImageError(detail), false);
+  assert.equal(isRetryableAssistantError(message), false);
+  assert.equal(normalizeError({ source: "model", code: "model_error", message: detail }).category, "provider_error");
+});
+
+test("Azure failed and incomplete output refusals are policy errors, even when Pi sees a length stop", async () => {
+  for (const item of [
+    { type: "message", status: "incomplete", content: [{ type: "refusal", refusal: "private refusal" }] },
+    { type: "message", status: "content_filter" },
+    { type: "refusal", status: "failed", refusal: "private refusal" },
+  ]) {
+    for (const status of ["failed", "incomplete"]) {
+      const { message } = await replay("azure", [{ type: `response.${status}`, response: {
+        status, output: [item], incomplete_details: status === "failed" ? null : { reason: "max_output_tokens" },
+      } }]);
+      assert.equal(message.stopReason, "error");
+      assert.equal(classifyProviderError(message.errorMessage), "content_filter", message.errorMessage);
+      assert.match(message.errorMessage!, /refusal|message:content_filter/);
+      assert.doesNotMatch(message.errorMessage!, /private/);
+    }
+  }
+});
+
+test("Azure error metadata is allowlisted and normal provider errors retain their classification", async () => {
+  for (const [code, kind, retry] of [
+    ["server_error", undefined, true], ["rate_limit_exceeded", "rate_limited", true],
+    ["timeout", undefined, true], ["invalid_api_key", "auth", false],
+  ] as const) {
+    const { message } = await replay("azure", [{ type: "response.failed", response: {
+      id: "private_id", status: "failed", output: [{ type: "private_type", status: "private_status" }],
+      error: { code, type: "invalid_request_error", param: "input", message: "private message" },
+      content_filters: [{ source: "prompt", blocked: false, content_filter_results: {
+        jailbreak: { detected: false }, private_key: { severity: "private_severity" },
+      } }],
+    } }]);
+    assert.match(message.errorMessage!, new RegExp(`code=${code}.*type=invalid_request_error.*param=input`));
+    assert.doesNotMatch(message.errorMessage!, /private/);
+    assert.equal(classifyProviderError(message.errorMessage), kind);
+    assert.equal(isRetryableAssistantError(message), retry);
+    assert.equal(isPoisonedImageError(message.errorMessage), false);
+    assert.equal(isRetryableWithoutImagesError(message.errorMessage), false);
+  }
+});
+
+test("an explicit Azure block takes precedence over a conflicting retryable code", async () => {
+  for (const code of ["server_error", "rate_limit_exceeded", "timeout"]) {
+    const { message } = await replay("azure", [{ type: "response.failed", response: {
+      status: "failed", error: { code, message: "private detail" },
+      content_filters: [{ source_type: "prompt", blocked: true }],
+    } }]);
+    assert.equal(classifyProviderError(message.errorMessage), "content_filter");
+    assert.match(message.errorMessage!, /source=prompt, blocked=true/);
+    assert.equal(isRetryableAssistantError(message), false);
+  }
+});
+
+test("Azure completed answers keep detection annotations out of the error path", async () => {
+  const item = { type: "message", id: "m", role: "assistant", status: "completed",
+    content: [{ type: "refusal", refusal: "I can offer a preview." }] };
+  const { message } = await replay("azure", [
+    { type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } },
+    { type: "response.output_item.done", output_index: 0, item },
+    { type: "response.completed", response: { status: "completed", output: [item],
+      content_filters: [{ source: "prompt", blocked: false, content_filter_results: { jailbreak: { detected: true } } }] } },
+  ]);
+  assert.equal(message.stopReason, "stop");
+  assert.match(JSON.stringify(message.content), /I can offer a preview/);
+  assert.equal(message.errorMessage, undefined);
+});
+
+test("Azure keeps late filter hits ahead of verbose safe annotations and untrusted fields", async () => {
+  const safe = { source_type: "prompt", blocked: false, content_filter_results: { hate: { filtered: false, severity: "safe" } } };
+  const { message } = await replay("azure", [{ type: "response.failed", response: {
+    id: "resp_" + "a".repeat(50), status: "failed", output: Array(100).fill({ type: "reasoning", status: "completed" }),
+    error: { code: "private_code", type: "private_type", param: "private_param", message: "private text" },
+    content_filters: [...Array(100).fill(safe),
+      { source_type: "completion", blocked: true, content_filter_results: { violence: { filtered: true, action: "block" } } },
+      { source_type: "completion", blocked: false, content_filter_results: { jailbreak: { detected: true } } },
+    ],
+  } }]);
+  const detail = message.errorMessage!;
+  assert.ok(detail.length <= 500);
+  assert.match(detail, /violence filtered=true action=block/);
+  assert.match(detail, /jailbreak detected=true/);
+  assert.match(sanitizeAnalyticsError(detail), /violence.*jailbreak/);
+  assert.doesNotMatch(detail, /private/);
+});
+
+test("Azure lists every positive category when the detailed verdicts exceed the run error limit", async () => {
+  const hits = ["hate", "sexual", "violence", "self_harm", "indirect_attack", "jailbreak", "profanity",
+    "protected_material_code", "protected_material_text", "custom_blocklists", "custom_topics", "ungrounded_material"];
+  const { message } = await replay("azure", [{ type: "response.incomplete", response: {
+    status: "incomplete", output: [], content_filters: hits.map(name => ({
+      source_type: "completion", blocked: false, content_filter_results: { [name]: { detected: true, filtered: false } },
+    })),
+  } }]);
+  assert.equal(classifyProviderError(message.errorMessage), "content_filter");
+  assert.ok(message.errorMessage!.length <= 500);
+  for (const hit of hits) assert.ok(message.errorMessage!.includes(hit), hit);
+});
+
+test("Azure reports inner verdicts and numeric evaluation errors without blocklist IDs or messages", async () => {
+  const { message } = await replay("azure", [{ type: "response.failed", response: {
+    status: "failed", error: { code: "invalid_request_error", param: "private param", innererror: {
+      content_filter_result: { custom_blocklists: [{ filtered: true, id: "private list" }] },
+    } },
+    content_filters: [{ source: "prompt", content_filter_results: { error: { code: 503, message: "private message" } } }],
+  } }]);
+  assert.equal(classifyProviderError(message.errorMessage), "content_filter");
+  assert.match(message.errorMessage!, /custom_blocklists filtered=true.*filterError=E503/);
+  assert.doesNotMatch(message.errorMessage!, /private/);
+  assert.equal(isRetryableAssistantError(message), false);
 });
 
 test("Azure filter reasons and policy error codes are safe on both Responses terminal events", async () => {

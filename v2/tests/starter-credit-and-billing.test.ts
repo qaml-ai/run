@@ -1587,6 +1587,61 @@ function azureText(text: string, inputTokens: number, outputTokens = 20) {
   return new Response(events.map(ev => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
+test("Azure blank failures after a completed refusal and a successful codemode round leave the cached prefix intact", async t => {
+  const { env } = await setup(t, 5);
+  const state = objectState(t);
+  const agent = new AgentDO(state.ctx, env);
+  await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: STARTER_CREDIT_MODEL, builtins: ["codemode"] });
+  const requests: Array<{ input: unknown[]; prompt_cache_key?: string }> = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    requests.push(await new Request(input, init).json() as typeof requests[number]);
+    switch (requests.length) {
+      case 1: return azureText("Não posso ajudar. Posso oferecer uma prévia.", 16633, 109);
+      case 3: return azureResponse({
+        type: "custom_tool_call", id: "ctc_lookup", call_id: "call_lookup", name: "codemode",
+        input: 'return ["create_bot", "list_bots"].join(" + ")',
+      }, 16756);
+      case 6: return azureText("OK", 25);
+    }
+    const failure = { type: "response.failed", response: {
+      id: `resp_blank${requests.length}`, status: "failed", error: null, output: [{ type: "reasoning" }],
+      content_filters: [{ source_type: "prompt", blocked: false, content_filter_results: Object.fromEntries(
+        ["hate", "sexual", "violence", "self_harm"].map(name => [name, { filtered: false, severity: "safe" }]),
+      ) }],
+    } };
+    return new Response(`event: response.failed\ndata: ${JSON.stringify(failure)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+  });
+  assert.equal((await agent.startRun({ prompt: "Original request", wait: true })).status, "completed");
+  for (const prompt of ["Isso", "Então cria um bot de vendas automaticas", "Cria o bot de vendas"]) {
+    const failed = await agent.startRun({ prompt, wait: true });
+    assert.equal(failed.error?.code, "model_error");
+    assert.equal(failed.error.providerError, undefined);
+    assert.match(failed.error.message, /^Unknown error .*status failed, 1 output items.*source=prompt, blocked=false/);
+  }
+  await state.drain();
+  const reopened = new AgentDO(state.ctx, env);
+  assert.equal((await reopened.startRun({ prompt: "New question", wait: true })).status, "completed");
+  assert.equal(requests.length, 6);
+  const bodies = requests.map(r => JSON.stringify(r.input));
+  assert.match(bodies[1]!, /Isso/);
+  assert.match(bodies[2]!, /Então cria/);
+  assert.match(bodies[3]!, /Então cria.*call_lookup.*create_bot \+ list_bots/);
+  assert.doesNotMatch(bodies[2]! + bodies[3]!, /Isso/);
+  assert.match(bodies[4]!, /Cria o bot/);
+  assert.match(bodies[5]!, /New question/);
+  assert.doesNotMatch(bodies[4]! + bodies[5]!, /Isso|Então cria|call_lookup|create_bot|list_bots/);
+  assert.doesNotMatch(bodies[5]!, /Cria o bot/);
+  const prefix = requests[1]!.input.slice(0, -1);
+  assert.match(JSON.stringify(prefix), /Original request.*Não posso ajudar/);
+  assert.ok(requests[1]!.prompt_cache_key);
+  for (const request of requests.slice(2)) {
+    assert.deepEqual(request.input.slice(0, prefix.length), prefix);
+    assert.equal(request.prompt_cache_key, requests[1]!.prompt_cache_key);
+  }
+  assert.match(JSON.stringify((await reopened.getHistory()).messages), /Isso.*Então cria.*create_bot \+ list_bots.*Cria o bot/);
+  await state.drain();
+});
+
 for (const legacy of [false, true]) {
   test(`Azure rejected input stays in history but leaves model context (${legacy ? "opaque failure after reopen" : "explicit block"})`, async t => {
     const { env } = await setup(t, 5);
