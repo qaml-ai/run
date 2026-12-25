@@ -102,6 +102,8 @@ import {
 import { makeMarker, parseMarker, type ImageReference } from "./image-request-marker.ts";
 import { streamingFetch } from "./image-request-stream.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
+import { formatResponseFailure, NO_ERROR_DETAILS } from "./responses-failure.ts";
+export { describeFailedResponse } from "./responses-failure.ts";
 import { assertMockModelAllowed, isProductionRuntime } from "../lib/runtime-env.ts";
 import { readStoredPiImage } from "./image-storage.ts";
 import { generationTasks, hasModelOutput, takeGeneration } from "./run-speed.ts";
@@ -1204,37 +1206,15 @@ function imageRequestFetch(transport: typeof fetch, codex: boolean): typeof fetc
   };
 }
 
-/** pi-ai's message for an OpenAI/Azure Responses `response.failed` event that carried no error and no reason. */
-const NO_ERROR_DETAILS = "Unknown error (no error details in response)";
-
-/**
- * What a `response.failed` event says besides its (missing) error: the response id (which the provider can trace),
- * its status, how much output it had, and which other fields it set (names only, never values). Azure sent 16 of
- * these to one tenant in the 48 hours to 2026-12-01 and the run said only "Unknown error".
- */
-export function describeFailedResponse(event: unknown): string | undefined {
-  if (!event || typeof event !== "object") return undefined;
-  const { type, response } = event as { type?: unknown; response?: unknown };
-  if (type !== "response.failed" || !response || typeof response !== "object") return undefined;
-  const r = response as Record<string, unknown>;
-  const parts: string[] = [];
-  if (typeof r.id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(r.id)) parts.push(`response ${r.id}`);
-  if (typeof r.status === "string" && /^[a-z_]{1,40}$/.test(r.status)) parts.push(`status ${r.status}`);
-  parts.push(`${Array.isArray(r.output) ? r.output.length : 0} output items`);
-  const usage = r.usage as { output_tokens?: unknown } | null | undefined;
-  if (usage && typeof usage.output_tokens === "number") parts.push(`${usage.output_tokens} output tokens`);
-  return parts.join(", ");
-}
-
 /** The top-level fields a failed response set, by name, for the log line (values may hold user content). */
 function failedResponseFieldNames(event: unknown): string[] {
   const response = (event as { response?: unknown } | null)?.response;
   if (!response || typeof response !== "object") return [];
-  return Object.entries(response as Record<string, unknown>)
-    .filter(([, v]) => v !== null && v !== undefined && !(Array.isArray(v) && v.length === 0))
-    .map(([k]) => k)
-    .filter((k) => /^[A-Za-z0-9_]{1,64}$/.test(k))
-    .slice(0, 40);
+  return ["id", "status", "output", "error", "incomplete_details", "content_filters", "usage", "instructions", "input"]
+    .filter(key => {
+      const value = (response as Record<string, unknown>)[key];
+      return value != null && !(Array.isArray(value) && value.length === 0);
+    });
 }
 
 // MONEY: V2-L32, V2-L40. Failure or cancellation can interrupt pi-ai's Responses usage parser.
@@ -1755,10 +1735,10 @@ export function wrapStreamsWithOverrides(
             }));
           }
           if (failure && failedResponseEvent !== undefined) restoreFailedUsage(failure.error, failedResponseEvent, attemptModel);
-          if (failure && failedResponseEvent !== undefined && failure.error.errorMessage?.includes(NO_ERROR_DETAILS)) {
-            const detail = describeFailedResponse(failedResponseEvent);
-            if (detail) failure.error.errorMessage = `${failure.error.errorMessage} (${detail})`;
-            console.warn(JSON.stringify({
+          if (failure?.reason === "error" && failedResponseEvent && !turnAbort.signal.aborted) {
+            const detail = formatResponseFailure(failedResponseEvent, failure.error);
+            if (detail) failure.error.errorMessage = detail;
+            if (detail?.startsWith(NO_ERROR_DETAILS)) console.warn(JSON.stringify({
               event: "model_response_failed_without_error",
               tenantId: imageStorage.tenantId,
               model: `${model.provider}/${model.id}`,
