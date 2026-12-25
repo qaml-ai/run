@@ -1,0 +1,64 @@
+--- a/dist/explain.js
++++ b/dist/explain.js
+@@ -299,8 +299,61 @@
+             if (better)
+                 best = { errors, declared };
+         }
++        // V2-L100: keep a more specific field error, but don't blame a tie on the first literal.
++        const first = best?.errors[0];
++        const overlap = first?.keyword === "oneOf" && first.message === "matches more than one alternative";
++        if (best?.errors.length === 1 && first.path === path && !overlap) {
++            const message = this.literalAlternatives(branches, b);
++            if (message !== undefined) {
++                out.push({ path, keyword, message });
++                return;
++            }
++        }
+         out.push(...(best?.errors ?? [{ path, keyword, message: "matches no alternative" }]));
+     }
++    literalAlternatives(branches, base) {
++        const values = new Set();
++        const others = new Set();
++        const seen = new Set();
++        let hasLiteral = false;
++        const collect = (node, parent) => {
++            if (!isSchemaObject(node) || seen.has(node))
++                return;
++            seen.add(node);
++            const b = this.c.r.baseFor(node, parent);
++            if (typeof node.$ref === "string") {
++                const target = this.c.r.resolve(node.$ref, b);
++                collect(target.node, target.base);
++            }
++            else if (Object.hasOwn(node, "const")) {
++                hasLiteral = true;
++                values.add(node.const);
++            }
++            else if (Array.isArray(node.enum)) {
++                hasLiteral ||= node.enum.length > 0;
++                for (const value of node.enum)
++                    values.add(value);
++            }
++            else if (Array.isArray(node.anyOf) || Array.isArray(node.oneOf)) {
++                for (const branch of Array.isArray(node.anyOf) ? node.anyOf : node.oneOf)
++                    collect(branch, b);
++            }
++            else if (node.type === "null")
++                values.add(null);
++            else if (typeof node.pattern === "string")
++                others.add(`string matching ${node.pattern}`);
++            else if (typeof node.type === "string")
++                others.add(node.type);
++            else if (Array.isArray(node.type) && node.type.every(t => typeof t === "string"))
++                others.add(node.type.join(" or "));
++            else
++                others.add("another matching schema");
++        };
++        for (const branch of branches)
++            collect(branch, base);
++        if (hasLiteral)
++            return [`expected one of ${listValues([...values])}`, ...others].join(" or ");
++    }
+     /** How many of the keys of `v` the branch `s` (through a `$ref`) declares in `properties`. */
+     declaredKeys(s, b, v) {
+         const node = isSchemaObject(s) && typeof s.$ref === "string" ? this.c.r.resolve(s.$ref, this.c.r.baseFor(s, b)).node : s;
