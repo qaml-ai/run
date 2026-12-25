@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import type { AgentSummary, ApiToken, UsageDay } from "../web/lib/api";
 import { resetSetupMemory } from "../web/lib/onboarding";
+import { saveProgress, setupRuns } from "../web/lib/setup-runs";
 import { samKey, teamFixture, teamMe } from "./team-fixtures";
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
@@ -235,7 +236,7 @@ describe("console shell routing", () => {
 
     expect(await screen.findByText("GET_STARTED_PAGE")).toBeTruthy();
     await waitFor(() => expect(document.title).toBe("Get started · camelRun"));
-    const link = screen.getByRole("link", { name: /Get started.*Next: Talk to an agent/ });
+    const link = screen.getByRole("link", { name: /Get started.*Next: your first agent/ });
     expect(link.getAttribute("href")).toBe("/console/start");
     expect(link.getAttribute("aria-current")).toBe("page");
   });
@@ -247,13 +248,29 @@ describe("console shell routing", () => {
 
     expect(await screen.findByText("HOME_PAGE")).toBeTruthy();
     await waitFor(() => expect(document.title).toBe("Home · camelRun"));
-    expect(screen.queryByText("Next: Talk to an agent")).toBeNull();
+    expect(screen.queryByRole("link", { name: /^Get started/ })).toBeNull();
     const link = screen.getByRole("link", { name: "Home" });
     expect(link.getAttribute("href")).toBe("/console/");
     expect(link.getAttribute("aria-current")).toBe("page");
   });
 
-  it("opens Overview at home once every step is done, and remembers it", async () => {
+  it("closes the sidebar card on an attributed first job and stays closed without a key or index row", async () => {
+    mockSession({ setup: "new", accountId: "fresh" });
+    renderAt("/console/");
+    await screen.findByText("GET_STARTED_PAGE");
+    const card = await screen.findByRole("link", { name: /^Get started/ });
+    act(() => saveProgress({ ...setupRuns(), chosen: true, arrived: "website",
+      success: { session: "agt_1", run: "run_1", first: true, origin: "website" } }));
+    await waitFor(() => expect(localStorage.getItem("camelrun:setup:tnt_1")).toBe("done"));
+    await waitFor(() => expect(document.contains(card)).toBe(false));
+    cleanup();
+    resetSetupMemory();
+    renderAt("/console/");
+    expect(await screen.findByText("HOME_PAGE")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: /^Get started/ })).toBeNull();
+  });
+
+  it("opens Overview at home for an established account, and remembers it", async () => {
     mockSession({ setup: "done" });
     renderAt("/console/");
 

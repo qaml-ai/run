@@ -17,6 +17,9 @@ claude mcp add --scope user --transport http camelrun https://run.camelai.com/mc
 codex mcp add camelrun --url https://run.camelai.com/mcp && codex mcp login camelrun
 ```
 
+In Claude, or ChatGPT on a Business, Enterprise or Edu plan, add `https://run.camelai.com/mcp` as a custom
+connector and sign in. The console's Get started page walks through each tool.
+
 ## 1. Get an API key
 
 Sign in to the console at <https://run.camelai.com/console/api-keys> and create an API

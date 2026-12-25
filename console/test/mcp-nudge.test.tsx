@@ -5,7 +5,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AccountMenu } from "../web/components/account-menu";
-import { McpConnectDialog, McpConnectProvider, useMcpConnect } from "../web/components/mcp-connect";
+import { McpConnectDialog } from "../web/components/mcp-connect-dialog";
+import { McpConnectProvider, useMcpConnect } from "../web/components/mcp-connect";
 import { setAgentIndexAccount } from "../web/lib/agent-index";
 import type { AgentSummary, Me } from "../web/lib/api";
 import {
@@ -565,6 +566,7 @@ describe("the corner card", () => {
       expect(region.textContent).not.toContain(name);
       expect(region.textContent).toContain("For example: “Make an agent that reviews my pull requests.”");
       fireEvent.click(within(region).getByRole("button", { name: "Add camelRun to your tool" }));
+      await act(async () => vi.dynamicImportSettled());
       expect(within(screen.getByRole("tabpanel")).getByText("Make an agent that reviews my pull requests.")).toBeTruthy();
     } finally {
       Reflect.deleteProperty(document, "fonts");
@@ -714,7 +716,7 @@ describe("which tab the steps open on", () => {
     const user = userEvent.setup();
     render(<McpConnectProvider account="ten_test"><main id="main" tabIndex={-1}><Opener from={from} /></main></McpConnectProvider>);
     await user.click(screen.getByRole("button", { name: "Open" }));
-    return within(screen.getByRole("dialog"));
+    return within(await screen.findByRole("dialog"));
   }
   const selected = (dialog: ReturnType<typeof within>) => dialog.getByRole("tab", { selected: true }).textContent;
 

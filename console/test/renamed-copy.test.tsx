@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Model } from "@/lib/api";
+import { useAgentIndex } from "@/lib/agent-index";
 import { useOnboarding } from "@/lib/onboarding";
 import { ChannelsPage } from "@/pages/channels";
 import { TestPanel } from "@/pages/channels/activity";
@@ -271,29 +272,28 @@ it("links a channel's agent and offers agents and session setups in Answers with
 });
 
 function Start() {
-  return <GetStartedPage onboarding={useOnboarding()} />;
+  return <GetStartedPage onboarding={useOnboarding(useAgentIndex())} />;
 }
 
-it("explains sessions in the Get started band", async () => {
-  history.replaceState(null, "", "/console/start");
-  stubAccount([], { extra: path => {
-    if (path === "/console/v2/tokens") return json({ tokens: [] });
-    if (path === "/console/v2/usage?days=90") return json({ days: [] });
-  } });
+it("keeps the approved Get started band and both paths in the new console", async () => {
+  history.replaceState(null, "", "/console/start?step=first");
+  stubAccount([], { extra: path => path === "/console/v2/tokens" ? json({ tokens: [] }) : undefined });
   render(<Start />);
-  await screen.findByText("An agent is a model with your instructions and tools. Each session is one conversation with it, with its own memory and files.");
+  await screen.findByText("camelRun runs AI agents in the cloud, each with its own computer, web access and files.");
+  expect(screen.getByRole("button", { name: /^Build my first agent/ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /^Show me a demo/ })).toBeTruthy();
 });
 
-it("names the latest session when Get started didn't see the code run", async () => {
-  history.replaceState(null, "", "/console/start");
+it("never credits a different session's activity to the code step", async () => {
+  history.replaceState(null, "", "/console/start?start=code");
   stubAccount([agent("support", { createdAt: now - 2 * HOUR })], { extra: path => {
     if (path === "/console/v2/tokens") return json({ tokens: [] });
-    if (path === "/console/v2/usage?days=90") return json({ days: [{ responses: 1 }] });
+    if (path === "/console/v2/agents/my-first-agent") return Response.json({}, { status: 404 });
   } });
   render(<Start />);
-  const summary = await screen.findByText(/^The latest run was in the session/);
-  expect(summary.textContent).toBe("The latest run was in the session support.");
-  expect(within(summary).getByText("support", { selector: "span.font-mono" })).toBeTruthy();
+  await screen.findByText("Waiting for a run from your code…");
+  expect(screen.queryByRole("link", { name: "Open agent" })).toBeNull();
+  expect(screen.queryByText("support")).toBeNull();
 });
 
 it("preserves the run query when opening a channel test session", async () => {

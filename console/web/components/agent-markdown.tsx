@@ -56,14 +56,23 @@ const MarkdownBlock = memo(function MarkdownBlock({ block }: { block: Block; ope
 }, (a, b) => a.block.raw === b.block.raw && a.block.type === b.block.type && a.open === b.open);
 
 function Inlines({ nodes }: { nodes: Inline[] }) {
-  return <>{nodes.map((node, at) => <InlineNode key={at} node={node} />)}</>;
+  // Keep punctuation flush with a filename, even if the model typed a space after the closing tick.
+  const followsFile = (at: number) => {
+    const previous = nodes[at - 1], next = nodes[at];
+    return previous?.type === "code" && /\.\w+$/.test(previous.text)
+      && next?.type === "text" && /^[ \t]*[.,;:!?]/.test(next.text);
+  };
+  return <>{nodes.map((node, at) => {
+    if (node.type === "text" && followsFile(at)) return node.text.trimStart();
+    return <InlineNode key={at} node={node} flush={node.type === "code" && followsFile(at + 1)} />;
+  })}</>;
 }
 
-function InlineNode({ node }: { node: Inline }): ReactNode {
+function InlineNode({ node, flush }: { node: Inline; flush: boolean }): ReactNode {
   switch (node.type) {
     case "text": return node.text;
     case "break": return <br />;
-    case "code": return <code className="bg-muted px-1 py-0.5 font-mono text-[0.85em]">{node.text}</code>;
+    case "code": return <code className={cn("bg-muted py-0.5 font-mono text-[0.85em]", flush ? "pl-1" : "px-1")}>{node.text}</code>;
     case "strong": return <strong className="font-semibold"><Inlines nodes={node.children} /></strong>;
     case "em": return <em><Inlines nodes={node.children} /></em>;
     case "del": return <del><Inlines nodes={node.children} /></del>;

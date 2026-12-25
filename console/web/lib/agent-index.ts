@@ -55,6 +55,13 @@ const byRecent = (a: AgentSummary, b: AgentSummary) =>
 const subscribers = new Map<() => void, number | undefined>();
 const notify = () => subscribers.forEach((_, listener) => listener());
 
+// Pending setup jobs need a status check even when the session list is unchanged and skips publish().
+const readListeners = new Set<() => void>();
+export function onAgentIndexRead(listener: () => void) {
+  readListeners.add(listener);
+  return () => { readListeners.delete(listener); };
+}
+
 class AgentIndex {
   state = emptyState;
   private readonly account = new AbortController();
@@ -137,6 +144,7 @@ class AgentIndex {
     this.head = head;
     this.lastHeadJson = headJson;
     this.lastHeadAt = Date.now();
+    readListeners.forEach(listener => listener());
     // A failed walk's error stays until a walk succeeds.
     this.headError = undefined;
     const pruned = head.agents.length >= HEAD_LIMIT ? this.pruneDeleted(head.agents) : false;
@@ -302,5 +310,6 @@ export function resetAgentIndex(): void {
   accountId = undefined;
   clearIndex();
   subscribers.clear();
+  readListeners.clear();
   updatePolling();
 }

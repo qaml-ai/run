@@ -247,7 +247,11 @@ type RunMetadata = {
 };
 /** A file a message carries: written to the session's repository first, then named by its path and commit. */
 export type AttachedFile = { path: string; commit: string; contentType: string };
-export type SendMessageOptions = { whileRunning?: "queue" | "steer" };
+export type SendMessageOptions = {
+  whileRunning?: "queue" | "steer";
+  idempotencyKey?: string;
+  outputSchema?: Record<string, unknown>;
+};
 
 export type SessionRun = RunMetadata & {
   /** Recorded agent slug from v3. */
