@@ -1587,6 +1587,54 @@ function azureText(text: string, inputTokens: number, outputTokens = 20) {
   return new Response(events.map(ev => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
+for (const legacy of [false, true]) {
+  test(`Azure rejected input stays in history but leaves model context (${legacy ? "opaque failure after reopen" : "explicit block"})`, async t => {
+    const { env } = await setup(t, 5);
+    const state = objectState(t);
+    const agent = new AgentDO(state.ctx, env);
+    await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: STARTER_CREDIT_MODEL });
+    const requests: string[] = [];
+    t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = await new Request(input, init).text();
+      requests.push(body);
+      if (!body.includes("REJECT-ME")) return azureText("safe answer", 25);
+      const events = [
+        { type: "response.created", response: { id: "resp_block", status: "in_progress" } },
+        { type: "response.output_item.added", output_index: 0, item: { id: "m", type: "message", role: "assistant", content: [] } },
+        { type: "response.content_part.added", item_id: "m", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } },
+        { type: "response.output_text.delta", item_id: "m", output_index: 0, content_index: 0, delta: "partial reply" },
+        { type: "response.failed", response: {
+          id: "resp_block", status: "failed", error: null, output: [{ type: "message" }],
+          ...legacy ? {} : { content_filters: [{ source_type: "completion", blocked: true }], usage: { input_tokens: 27, output_tokens: 3 } },
+        } },
+      ];
+      return new Response(events.map(ev => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join(""),
+        { headers: { "content-type": "text/event-stream" } });
+    });
+    assert.equal((await agent.startRun({ prompt: "remember me", wait: true })).status, "completed");
+    const failed = await agent.startRun({ prompt: "REJECT-ME", wait: true });
+    assert.equal(failed.error?.code, "model_error");
+    if (legacy) {
+      assert.match(failed.error.message, /Unknown error .*response resp_block, status failed, 1 output items/);
+      assert.equal(failed.error.providerError, undefined);
+    } else {
+      assert.equal(failed.error.providerError, "content_filter");
+      assert.deepEqual([failed.usage.inputTokens, failed.usage.outputTokens], [27, 3]);
+    }
+    await state.drain();
+    const next = legacy ? new AgentDO(state.ctx, env) : agent;
+    const result = await next.startRun({ prompt: "benign follow-up", wait: true });
+    assert.equal(requests.length, 3);
+    assert.doesNotMatch(requests[2]!, /REJECT-ME|partial reply/);
+    assert.match(requests[2]!, /remember me.*safe answer.*benign follow-up/);
+    assert.equal(result.status, "completed");
+    assert.equal((await next.getRun(failed.id)).status, "failed");
+    const history = JSON.stringify((await next.getHistory()).messages);
+    assert.match(history, /REJECT-ME.*partial reply/);
+    await state.drain();
+  });
+}
+
 test("a resumed run keeps the payer it started with; the next run uses a key added meanwhile (#1441)", async t => {
   for (const c of [
     { name: "openai", model: "openai/gpt-5.5", platformHost: "api.openai.com", provider: "openai" },

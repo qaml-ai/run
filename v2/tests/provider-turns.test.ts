@@ -7,8 +7,11 @@ import * as google from "@earendil-works/pi-ai/api/google-generative-ai";
 import * as codex from "@earendil-works/pi-ai/api/openai-codex-responses";
 import * as chat from "@earendil-works/pi-ai/api/openai-completions";
 import * as responses from "@earendil-works/pi-ai/api/openai-responses";
+import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
+import { normalizeError } from "../worker/src/observability/error-normalizer.ts";
 import { isEmptyAtOutputLimit, lengthContinuationMessage } from "../worker/src/pi/length-guard.ts";
-import { createProviderRequestHook, responseCost, wrapStreamsWithOverrides } from "../worker/src/pi/models.ts";
+import { createProviderRequestHook, isPoisonedImageError, isRetryableWithoutImagesError, responseCost, wrapStreamsWithOverrides } from "../worker/src/pi/models.ts";
 import { classifyProviderError } from "../worker/src/pi/provider-errors.ts";
 
 const task: Message = { role: "user", content: "test", timestamp: 1 };
@@ -109,6 +112,91 @@ for (const provider of Object.keys(routes) as Route[]) {
     }
   });
 }
+
+test("Azure exposes a blocked completion without copying free text or arbitrary filter fields", async () => {
+  const { message } = await replay("azure", [{ type: "response.failed", response: {
+    id: "resp_filtered", status: "failed", error: null, instructions: "private instructions", input: "private prompt",
+    output: [{ type: "message", status: "incomplete", content: [{ text: "private output" }] }],
+    content_filters: [
+      { source_type: "prompt", blocked: false, content_filter_results: { hate: { filtered: false, severity: "safe" } } },
+      { source_type: "completion", blocked: true, content_filter_results: {
+        violence: { filtered: true, severity: "high", details: "private content" },
+        private_category: { filtered: true }, sexual: { severity: "private_severity" },
+      } },
+      { source_type: "private_source", blocked: "private", content_filter_results: null },
+    ],
+    usage: { input_tokens: 42, output_tokens: 7 },
+  } }]);
+  assert.equal(message.stopReason, "error");
+  assert.deepEqual([message.usage.input, message.usage.output], [42, 7]);
+  const detail = message.errorMessage!;
+  assert.equal(classifyProviderError(detail), "content_filter", detail);
+  const cause = normalizeError({ source: "model", code: "model_error", message: detail });
+  assert.deepEqual([cause.category, cause.providerError, cause.retryable], ["content_filter", "content_filter", false]);
+  assert.ok(isPoisonedImageError(detail));
+  assert.ok(isRetryableWithoutImagesError(detail));
+  assert.match(detail, /response resp_filtered, status failed, 1 output items/);
+  assert.match(detail, /incomplete/);
+  assert.match(detail, /completion.*blocked=true.*violence.*filtered=true.*severity=high/);
+  assert.match(detail, /prompt.*blocked=false/);
+  assert.doesNotMatch(detail, /unknown error|private/i);
+});
+
+test("Azure filter reasons and policy error codes are safe on both Responses terminal events", async () => {
+  for (const status of ["incomplete", "failed"]) {
+    const { message } = await replay("azure", [{ type: `response.${status}`, response: {
+      id: "resp_policy", status, output: [],
+      ...(status === "incomplete" ? { incomplete_details: { reason: "content_filter" } }
+        : { error: { code: "content_filter", type: "invalid_request_error", message: "private prompt" } }),
+    } }]);
+    assert.equal(message.stopReason, "error");
+    assert.equal(classifyProviderError(message.errorMessage), "content_filter");
+    assert.match(message.errorMessage!, /response resp_policy, status/);
+    assert.match(message.errorMessage!, status === "incomplete" ? /reason=content_filter/ : /code=content_filter.*type=invalid_request_error/);
+    assert.doesNotMatch(message.errorMessage!, /private/);
+  }
+});
+
+test("Azure annotations and an incomplete output item alone do not imply a policy block", async () => {
+  const { message } = await replay("azure", [{ type: "response.failed", response: {
+    id: "resp_other", status: "failed", output: [{ status: "incomplete" }],
+    error: { code: "server_error", type: "server_error", message: "private text" },
+    content_filters: [{ source_type: "prompt", blocked: false, content_filter_results: {
+      jailbreak: { filtered: false, detected: true },
+    } }],
+  } }]);
+  assert.equal(classifyProviderError(message.errorMessage), undefined);
+  assert.equal(isPoisonedImageError(message.errorMessage), false);
+  assert.ok(isRetryableAssistantError(message));
+  assert.match(message.errorMessage!, /code=server_error/);
+  assert.doesNotMatch(message.errorMessage!, /private/);
+});
+
+test("Azure error sanitization preserves overflow and policy handling without leaking the provider message", async () => {
+  const failed = async (description: string) => (await replay("azure", [{ type: "response.failed", response: {
+    id: "resp_bad", status: "failed", output: [],
+    error: { code: "invalid_request_error", message: description + " private prompt" },
+  } }])).message;
+  const overflow = await failed("Your input exceeds the context window.");
+  assert.ok(isContextOverflow(overflow));
+  assert.equal(isRetryableWithoutImagesError(overflow.errorMessage), false);
+  assert.equal(classifyProviderError(overflow.errorMessage), "context_length");
+  const policy = await failed("The prompt triggered the content management policy.");
+  assert.equal(classifyProviderError(policy.errorMessage), "content_filter");
+  assert.doesNotMatch(overflow.errorMessage! + policy.errorMessage!, /private/);
+});
+
+test("Azure filtered flags alone identify a block and token counts never request a retry", async () => {
+  for (const filtered of [false, true]) {
+    const { message } = await replay("azure", [{ type: "response.failed", response: {
+      id: "resp_flags", status: "failed", output: [], usage: { input_tokens: 33, output_tokens: 429 },
+      content_filters: [{ source_type: "completion", content_filter_results: { violence: { filtered } } }],
+    } }]);
+    assert.equal(classifyProviderError(message.errorMessage), filtered ? "content_filter" : undefined);
+    assert.equal(isRetryableAssistantError(message), false);
+    assert.equal(message.usage.output, 429);
+  }
+});
 
 test("Responses and Gemini continuation requests discard signed thinking after transcript reload", async () => {
   for (const provider of ["openai", "gemini"] as const) {

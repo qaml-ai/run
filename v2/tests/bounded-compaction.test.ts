@@ -21,12 +21,15 @@ import {
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
+  AssistantEntry,
   CompactionEntry,
   createRegistry,
   defineExtension,
   defineTool,
   Harness,
   MemoryStorage,
+  ToolResultEntry,
+  UserEntry,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
@@ -37,7 +40,9 @@ import {
   toolResultCharCap,
 } from "../worker/src/pi/bounded-compaction.ts";
 import { createCamelRunBillingExtension, type CamelRunBillingExtensionOptions } from "../worker/src/pi/extensions.ts";
-import { importLegacyTranscriptToPi } from "../worker/src/pi/migrate.ts";
+import { compactionHistoryHint } from "../worker/src/pi/history-core.ts";
+import { docsFromEntries } from "../worker/src/pi/history-index.ts";
+import { CamelRunUserEntry, importLegacyTranscriptToPi } from "../worker/src/pi/migrate.ts";
 import { compactReserveTokens } from "../worker/src/pi/models.ts";
 import type { StoredMessage } from "../worker/src/types.ts";
 
@@ -97,7 +102,7 @@ function stream(msg: AssistantMessage) {
 
 interface Call { kind: "summary" | "prefix" | "generation"; tokens: number; overflow: boolean; context: TranscriptContext }
 
-function fixture(opts: { summaryStop?: "length"; billing?: CamelRunBillingExtensionOptions } = {}) {
+function fixture(opts: { summaryStop?: "length"; rejectPrefix?: boolean; billing?: CamelRunBillingExtensionOptions } = {}) {
   const calls: Call[] = [];
   const respond = (context: TranscriptContext): AssistantMessage => {
     const msgs = context.messages as Message[];
@@ -112,8 +117,16 @@ function fixture(opts: { summaryStop?: "length"; billing?: CamelRunBillingExtens
     const overflow = tokens > WINDOW;
     calls.push({ kind, tokens, overflow, context });
     if (overflow) return reply([], "error", 0, OVERFLOW);
+    if (kind === "prefix" && opts.rejectPrefix) return reply([], "error", 0, OVERFLOW);
     if (kind === "summary" && opts.summaryStop) return reply([{ type: "text", text: "## Goal\nCut off" }], opts.summaryStop, tokens);
     if (kind !== "generation") return reply([{ type: "text", text: `## Goal\nSummary #${calls.length} keeps ORDER-7731.` }], "stop", tokens);
+    if (last?.role === "user" && text(last.content).startsWith("LOOKUP ")) {
+      const table = text(last.content).slice(7);
+      return reply([{ type: "toolCall", id: `call_${table}`, name: "dump", arguments: { table } }], "toolUse", tokens);
+    }
+    if (last?.role === "toolResult" && last.toolCallId === "call_flagged") {
+      return reply([{ type: "text", text: "partial answer" }], "error", tokens, "Provider content_filter");
+    }
     if (last?.role === "user" && text(last.content).includes("DUMP-PLEASE")) {
       return reply([{ type: "toolCall", id: "call_dump", name: "dump", arguments: { table: "orders" } }], "toolUse", tokens);
     }
@@ -136,7 +149,8 @@ function fixture(opts: { summaryStop?: "length"; billing?: CamelRunBillingExtens
     name: "dump",
     description: "Dump a table.",
     parameters: obj({ table: str({ description: "Table" }) }),
-    async execute() {
+    async execute({ table }) {
+      if (table !== "orders") return { output: [{ type: "text", text: `row from ${table}` }] };
       // ~300k tokens on the provider's count: larger than the whole window.
       return { output: [{ type: "text", text: `ROWS-BEGIN ${"row,42,ORDER-7731,shipped;".repeat(24_000)} ROWS-END` }] };
     },
@@ -234,6 +248,90 @@ test("a tool result too large for the request is cut (head and tail kept, marked
   console.log(`LIVE stored=${stored.length} sent=${sentText.length} cap=${toolResultCharCap(WINDOW)} tail=${JSON.stringify(stored.slice(-120))}`);
   assert.ok(stored.length > toolResultCharCap(WINDOW));
   assert.ok(sentText.endsWith(stored.slice(-200)), "the tail is kept");
+});
+
+test("filtered turns stay out of generation, both compaction requests and the summary's history hint", async (t) => {
+  const fx = fixture({
+    rejectPrefix: true, // Exercise the bounded fallback on the same transcript.
+    billing: { compactionHint: entries => compactionHistoryHint(docsFromEntries(entries, new Map(), null).docs) },
+  });
+  const harness = await openHarness(fx);
+  t.after(() => harness.close(BG));
+  const conv = await harness.root(BG, {
+    agent: { model: { provider: MODEL.provider, modelId: MODEL.id }, tools: [fx.dump] },
+  });
+  const submit = async (content: string, runId: string) => (await conv.submit({
+    type: "input", content, requestId: runId, entry: { kind: CamelRunUserEntry.kind, data: { runId } },
+  }, BG)).wait(BG);
+  assert.equal((await submit("LOOKUP clean", "run_1")).status, "done");
+  const blocked = await submit("LOOKUP flagged", "run_2");
+  assert.ok(blocked.status === "unanswered" && blocked.reason === "model_error");
+  assert.match(JSON.stringify(fx.calls.at(-1)!.context.messages), /row from flagged/);
+  assert.equal((await submit("next question", "run_3")).status, "done");
+  const next = fx.calls.at(-1)!;
+  assert.match(JSON.stringify(next.context.messages), /next question/);
+
+  await conv.configure({ compaction: { enabled: true, keepRecentTokens: 1 } }, BG);
+  await harness.waitForTask(await conv.compact(undefined, BG), BG);
+  const [prefix, summary] = fx.calls.slice(-2);
+  assert.equal(prefix.kind, "prefix");
+  assert.ok(isChunk(summary));
+  for (const call of [next, prefix, summary]) {
+    const messages = call.context.messages as Message[];
+    assert.doesNotMatch(JSON.stringify(messages), /flagged|partial answer/);
+    assert.match(JSON.stringify(messages), /row from clean/);
+    if (call.kind === "summary") continue; // Serialized by the bounded summarizer.
+    const pair = messages.flatMap(m => m.role === "assistant"
+      ? m.content.filter(c => c.type === "toolCall").map(c => `call:${c.id}`)
+      : m.role === "toolResult" ? [`result:${m.toolCallId}`] : []);
+    assert.deepEqual(pair, ["call:call_clean", "result:call_clean"]);
+  }
+  const hint = text((await conv.context(BG)).head?.model?.[0]?.content);
+  assert.match(hint, /LOOKUP clean/);
+  assert.doesNotMatch(hint, /flagged|partial answer/);
+});
+
+test("replay uses the last attempt, preserves unrelated inputs and follows Pi's tool result ordering", async t => {
+  const fx = fixture();
+  const harness = await openHarness(fx);
+  t.after(() => harness.close(BG));
+  const conv = await harness.root(BG, {
+    agent: { model: { provider: MODEL.provider, modelId: MODEL.id }, tools: [fx.dump] },
+    init: async (tx, id) => {
+      const user = (content: string) => tx.appendEntry(UserEntry, id, { model: [{ role: "user", content, timestamp: 1 }] });
+      const assistant = (message: AssistantMessage) => tx.appendEntry(AssistantEntry, id, { model: [message] });
+      const call = (id: string) => assistant(reply([{ type: "toolCall", id, name: "dump", arguments: {} }], "toolUse", 1));
+      const blocked = () => assistant(reply([], "error", 0, "Response incomplete: content_filter"));
+      await user("aborted");
+      await assistant(reply([], "aborted", 0));
+      await user("transient");
+      await assistant(reply([], "error", 0, "503"));
+      await user("recovered");
+      await blocked();
+      await assistant(reply([{ type: "text", text: "retry succeeded" }], "stop", 1));
+      await user("first rejection");
+      await assistant(reply([], "error", 0, "503"));
+      await blocked();
+      await user("keep pair");
+      await call("kept");
+      await user("second rejection");
+      await tx.appendEntry(ToolResultEntry, id, { data: { diagnostics: [] }, model: [{
+        role: "toolResult", toolCallId: "kept", toolName: "dump", content: [], isError: false, timestamp: 1,
+      }] });
+      await blocked();
+      await user("third rejection");
+      await call("missing"); // Pi supplies a synthetic result in the ordered request.
+      await blocked();
+      await user("separate input");
+    },
+  });
+  assert.equal((await (await conv.submit({ type: "input", content: "follow-up" }, BG)).wait(BG)).status, "done");
+  const messages = fx.calls.at(-1)!.context.messages;
+  assert.deepEqual(messages.filter(m => m.role === "user").map(m => text(m.content)),
+    ["aborted", "transient", "recovered", "keep pair", "separate input", "follow-up"]);
+  assert.deepEqual(messages.flatMap(m => m.role === "toolResult" ? [m.toolCallId] : []), ["kept"]);
+  assert.match(JSON.stringify(messages), /retry succeeded/);
+  assert.doesNotMatch(JSON.stringify(messages), /missing/);
 });
 
 test("capOversizedToolResults leaves ordinary requests untouched", () => {

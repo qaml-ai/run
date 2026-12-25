@@ -1,3 +1,4 @@
+import { rejectedTurns } from "./rejected-turns.ts";
 import { approvalPrompt } from "../lib/approval.ts";
 import { detectToolCallLoop, TOOL_LOOP_ERROR_CODE } from "./tool-loop-guard.ts";
 import { APPLY_PATCH_DESCRIPTION, APPLY_PATCH_INSTRUCTIONS } from "./apply-patch-grammar.ts";
@@ -1296,7 +1297,7 @@ export function buildPrefixPreservingCompactionPrompt(instructions?: string): st
   return `${PREFIX_PRESERVING_COMPACTION_PROMPT}${focus}`;
 }
 
-type CompactionHookRuntime = HookApi & {
+type HookRuntime = HookApi & {
   readonly signal?: AbortSignal;
   readonly settings?: Settings;
   agent?: (context: Context) => Promise<Agent>;
@@ -1482,14 +1483,16 @@ export function createCamelRunBillingExtension(
           const check = await checkSpendExceeded(api, context);
           const output = check.exceeded ? undefined : options.getRunOutputLimits?.();
           const exhausted = output?.maxOutputTokens != null && output.outputTokens >= output.maxOutputTokens;
-          const loop = check.exceeded || exhausted ? null : detectToolCallLoop(request.messages, options.getMaxIdenticalToolCalls?.() ?? null);
+          const view = check.exceeded || exhausted ? undefined : await (api as HookRuntime).context?.(api.conversationId, context);
+          const messages = view ? rejectedTurns(view, "generation").messages(request.messages) : request.messages;
+          const loop = check.exceeded || exhausted ? null : detectToolCallLoop(messages, options.getMaxIdenticalToolCalls?.() ?? null);
           if (!check.exceeded && !exhausted && !loop) {
             // One giant tool output (a dump, a huge file read) must not make the request larger than the window:
             // cut it, head and tail kept, with a marker. Unchanged requests are sent as they are.
             const ref = (await api.snapshot(AgentDoc, api.conversationId, context))?.model;
             const model = ref ? api.models.getModel(ref.provider, ref.modelId) : undefined;
-            const capped = model ? capOversizedToolResults(request.messages, model.contextWindow) : undefined;
-            return capped ? { messages: capped } : undefined;
+            const capped = model ? capOversizedToolResults(messages, model.contextWindow) : undefined;
+            return capped || messages !== request.messages ? { messages: capped ?? messages } : undefined;
           }
 
           if (check.exceeded) await emitSpendLimitExceeded(api, check);
@@ -1523,7 +1526,7 @@ export function createCamelRunBillingExtension(
             return { kind: "decline" };
           }
 
-          const rt = api as CompactionHookRuntime;
+          const rt = api as HookRuntime;
           const agentState = await api.snapshot(AgentDoc, api.conversationId, context);
           const ref = agentState?.model;
           const models = api.models;
@@ -1581,7 +1584,15 @@ export function createCamelRunBillingExtension(
             await options.onUsageRecorded?.(billingEvent);
           };
 
-          const hint = options.compactionHint?.(compaction.entries) || "";
+          // The cut can fall inside a rejected turn. Consult the whole active
+          // range for both summarizers and the hint that quotes user openings.
+          const view = await rt.context?.(api.conversationId, context);
+          const clean = view && rejectedTurns(view, "compaction");
+          const source = clean?.messages(compaction.messages) ?? compaction.messages;
+          if (source.length < compaction.messages.length && !source.some(m => m.role !== "system")) {
+            return { kind: "decline" };
+          }
+          const hint = options.compactionHint?.(clean?.entries(compaction.entries) ?? compaction.entries) || "";
           // A hook that throws is reported and skipped by pi, which then runs its own summarizer over the whole
           // history: a failure declines instead, and says so to the caller (idle and manual compaction report it).
           const declineFailed = (err: unknown) => {
@@ -1598,7 +1609,7 @@ export function createCamelRunBillingExtension(
               const { summary } = await summarizeBounded({
                 models,
                 model,
-                messages: compaction.messages,
+                messages: source,
                 instructions: compaction.instructions,
                 reasoning: thinkingLevel,
                 sessionId,
@@ -1627,18 +1638,14 @@ export function createCamelRunBillingExtension(
           };
 
           // Overflow means the full live prefix already exceeded the model's context window: no prefix attempt.
-          if (compaction.reason === "overflow" || typeof rt.context !== "function") {
-            return bounded();
-          }
-
-          const view = await rt.context(api.conversationId, context);
-          if (!view.messages || view.messages.length === 0) {
+          if (compaction.reason === "overflow" || !view?.messages.length) {
             return bounded();
           }
 
           const maxTokens = summaryMaxOutputTokens(model);
           // The live context as the generation sends it (giant tool results cut the same way, so the prefix matches).
-          const liveMessages = capOversizedToolResults(view.messages, model.contextWindow) ?? view.messages;
+          const live = clean?.messages(view.messages) ?? view.messages;
+          const liveMessages = capOversizedToolResults(live, model.contextWindow) ?? live;
           const prompt = buildPrefixPreservingCompactionPrompt(compaction.instructions);
           // The prefix-preserving request is the whole live context plus the prompt: only when that fits the window
           // (the newest response's real usage plus estimates of what follows it).
