@@ -110,7 +110,7 @@ import { generationTasks, hasModelOutput, takeGeneration } from "./run-speed.ts"
 import { createMockProvider } from "./mock-provider.ts";
 import { responsesCodeTools, restoreBashTimeout } from "./responses-code-tools.ts";
 import { answerRoom } from "./output-headroom.ts";
-import { BlankStopEvidence, CHIME_SILENCE, chimeInput } from "./empty-stop.ts";
+import { BlankStopEvidence } from "./empty-stop.ts";
 import { EMPTY_STOP_ERROR, answerAfterTools, continuationReasoning, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit, withoutContinuedLengthStops } from "./length-guard.ts";
 import { classifyStreamGuardError, guardMessage, maxTurnOutputTokens, MODEL_STREAM_STALLED_PREFIX, repeatedBashCommand, RunawayOutputGuard, type RunawayTrip } from "./runaway-guard.ts";
 import { payloadHasTools, stripToolsForStructuredOutput } from "./structured-output.ts";
@@ -1723,18 +1723,13 @@ export function wrapStreamsWithOverrides(
               }
             }
             if (!failure && finalMsg) {
-              const prior = isBlankStop(finalMsg) ? answerAfterTools(context.messages) : undefined;
+              // V2-L104. Both tool-answer recovery and retry require a verified natural stop.
+              const cleanBlank = isBlankStop(finalMsg) && !chatRefusal && evidence.clean(finalMsg) && !turnAbort.signal.aborted;
+              const prior = cleanBlank ? answerAfterTools(context.messages) : undefined;
               let detail = chatRefusal ? "Provider content_filter: the model refused the request." : invalidTurn(finalMsg, prior);
+              retryBlank = cleanBlank && detail === EMPTY_STOP_ERROR && !blankRetried;
               if (!detail && textOnly && finalMsg.content.some(part => part.type === "toolCall")) {
                 detail = EMPTY_STOP_ERROR;
-              } else if (detail === EMPTY_STOP_ERROR && evidence.clean(finalMsg) && !turnAbort.signal.aborted) {
-                if (chimeInput(context.messages)) {
-                  finalMsg.diagnostics = [...(finalMsg.diagnostics ?? []), { type: CHIME_SILENCE, timestamp: Date.now() }];
-                  finalMsg.content = finalMsg.content.filter(part => part.type !== "text");
-                  detail = undefined;
-                } else {
-                  retryBlank = !blankRetried;
-                }
               }
               if (detail) {
                 // Fail before pi commits the answer or a successful retry quarantines images. Keep usage.

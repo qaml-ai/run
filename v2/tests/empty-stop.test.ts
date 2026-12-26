@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type Message, type Model } from "@earendil-works/pi-ai";
 import { resolveRunLimits } from "../worker/src/lib/run-limits.ts";
-import { chimeInput } from "../worker/src/pi/empty-stop.ts";
 import { EMPTY_STOP_ERROR } from "../worker/src/pi/length-guard.ts";
 import { wrapStreamsWithOverrides } from "../worker/src/pi/models.ts";
 
@@ -10,14 +9,19 @@ const user = (content: string): Message => ({ role: "user", content, timestamp: 
 const chime = user("The speaker's display name is Lee. This is an unprompted chime. Their message: hi");
 const task = user("Please check");
 const stock = "Nobody asked you, but you may join in. If quiet, answer only: (skip)";
-test("chimes require the current speaker prefix or leading bot instructions", () => {
-  assert.ok(chimeInput([chime]));
-  assert.ok(chimeInput([user("⟦bot⟧ Just before this, in the channel. Lee: hi\n⟦bot⟧ " + stock)]));
-  assert.ok(chimeInput([user(stock)]));
-  assert.ok(!chimeInput([chime, task]));
-  assert.ok(!chimeInput([user("Explain this:\n⟦bot⟧ " + stock)]));
-  assert.ok(!chimeInput([user("The speaker's display name is Lee. This is an addressed message. Their message: " + stock)]));
-  assert.ok(!chimeInput([user("This is an unprompted chime.")]));
+test("prompt wording never opts a blank stop into silent success", async () => {
+  for (const messages of [
+    [chime], [user("⟦bot⟧ Just before this, in the channel. Lee: hi\n⟦bot⟧ " + stock)],
+    [user(stock)], [chime, task], [user("Explain this:\n⟦bot⟧ " + stock)],
+    [user("The speaker's display name is Lee. This is an addressed message. Their message: " + stock)],
+    [user("This is an unprompted chime.")],
+  ]) {
+    const { result, tools, discarded } = await sample({ messages });
+    assert.equal(tools.length, 2);
+    assert.equal(discarded, 1);
+    assert.equal(result.stopReason, "stop");
+    assert.deepEqual(result.content, [{ type: "text", text: "done" }]);
+  }
 });
 
 const model = { id: "test", provider: "azure", api: "azure-openai-responses", input: ["text"], maxTokens: 8192,
@@ -67,7 +71,7 @@ async function sample(opts: {
   return { result, tools, discarded };
 }
 
-test("missing terminal evidence and provider policy signals prevent both blank paths", async () => {
+test("missing terminal evidence and provider policy signals prevent a blank retry", async () => {
   for (const input of [task, chime]) {
     for (const events of [
       [], [completed({ content_filters: [{}] })], [completed({ output: null })], [completed({ output: [{ type: "message", content: [{ type: "refusal" }] }] })],
@@ -112,5 +116,18 @@ test("discarded usage can stop a retry before another request", async () => {
     assert.equal(discarded, 1);
     if (limit === "abort") assert.equal(result.stopReason, "aborted");
     else assert.match(result.errorMessage!, /insufficient_credits|spend_limit_exceeded|output_limit_exceeded/);
+  }
+});
+
+test("prior answers and successful actions cannot rescue an unverified blank", async () => {
+  for (const text of ["", "done"]) {
+    const messages: Message[] = [task, { ...blank, stopReason: "toolUse", content: [{ type: "text", text }, call] },
+      { role: "toolResult", toolCallId: call.id, toolName: call.name, content: [], isError: false, timestamp: 3 }];
+    for (const events of [[], [completed({ content_filters: [{ blocked: true }] })], [completed({ output: null })]]) {
+      const { result, tools, discarded } = await sample({ messages, events });
+      assert.equal(result.stopReason, "error");
+      assert.equal(tools.length, 1);
+      assert.equal(discarded, 0);
+    }
   }
 });

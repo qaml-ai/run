@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { resolveRunLimits } from "../worker/src/lib/run-limits.ts";
 import { normalizeContext, type Api, type Message, type Model, type ProviderStreams } from "@earendil-works/pi-ai";
 import * as anthropic from "@earendil-works/pi-ai/api/anthropic-messages";
 import * as azure from "@earendil-works/pi-ai/api/azure-openai-responses";
@@ -30,7 +31,7 @@ type Route = keyof typeof routes;
 type Frame = Record<string, unknown>;
 
 // Exercise the installed adapters (including Codex's SSE normalization) with an in-memory transport.
-async function replay(provider: Route, frames: Frame[], messages: Message[] = [task]) {
+async function replay(provider: Route, frames: Frame[], messages: Message[] = [task], meteredCalls?: number) {
   const [adapter, api, id] = routes[provider];
   const model: Model<Api> = {
     provider, api, id, name: id, baseUrl: "https://fixture.invalid/v1", input: ["text"],
@@ -38,9 +39,14 @@ async function replay(provider: Route, frames: Frame[], messages: Message[] = [t
     cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
   };
   const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } };
+  let discarded = 0;
   const streams = wrapStreamsWithOverrides(adapter as unknown as ProviderStreams,
     () => ({ apiKey: `fixture.${btoa(JSON.stringify(claims))}.fixture`, baseUrl: model.baseUrl }),
-    { tenantId: "test", mediaBucket: undefined as never });
+    { tenantId: "test", mediaBucket: undefined as never, ...meteredCalls !== undefined && {
+      claimBlankRetry: () => true,
+      getRunStreamLimits: () => ({ ...resolveRunLimits({}), spendLimitUsd: null, priorRunSpendUsd: 0, priorRunOutputTokens: 0 }),
+      onAbortedUsage: () => { discarded++; },
+    } });
   const bodies: string[] = [];
   const hook = createProviderRequestHook();
   const stream = streams.streamSimple(model, normalizeContext({ messages }), {
@@ -59,7 +65,8 @@ async function replay(provider: Route, frames: Frame[], messages: Message[] = [t
   const events = [];
   for await (const event of stream) events.push(event.type);
   const message = await stream.result();
-  assert.equal(bodies.length, 1, message.errorMessage);
+  assert.equal(bodies.length, meteredCalls ?? 1, message.errorMessage);
+  assert.equal(discarded, (meteredCalls ?? 1) - 1);
   assert.equal(events.at(-1), message.stopReason === "error" ? "error" : "done");
   return { message, body: bodies[0]! };
 }
@@ -446,19 +453,27 @@ test("recorded inference disables OpenRouter web plugins without changing ordina
   }
 });
 
-test("Azure blank chimes require clean completed-event metadata", async () => {
-  const input: Message = { ...task, content: "The speaker's display name is Lee. This is an unprompted chime. Their message: hi" };
-  for (const [expected, metadata] of [
-    ["stop", {}],
-    ["stop", { content_filters: [{ blocked: false, content_filter_results: { hate: { filtered: false, severity: "safe" } } }] }],
-    ["error", { content_filters: [{ blocked: true }] }],
-    ["error", { content_filters: [{ content_filter_results: { jailbreak: { detected: true } } }] }],
-    ["error", { output: [{ type: "message", content: [{ type: "refusal" }] }] }],
+test("OpenRouter retries only matching clean native stop reasons", async () => {
+  for (const [native_finish_reason, calls] of [["end_turn", 2], ["STOP", 2], ["SAFETY", 1], ["unknown", 1]] as const) {
+    const { message } = await replay("openrouter", [
+      { choices: [{ index: 0, finish_reason: "stop", native_finish_reason, delta: {} }] },
+    ], [task], calls);
+    assert.equal(message.stopReason, "error");
+  }
+});
+
+test("Azure retries a blank only with clean completed-event metadata", async () => {
+  for (const [calls, metadata] of [
+    [2, {}],
+    [2, { content_filters: [{ blocked: false, content_filter_results: { hate: { filtered: false, severity: "safe" } } }] }],
+    [1, { content_filters: [{ blocked: true }] }],
+    [1, { content_filters: [{ content_filter_results: { jailbreak: { detected: true } } }] }],
+    [1, { output: [{ type: "message", content: [{ type: "refusal" }] }] }],
   ] as const) {
     const frames = wire("azure", "stop");
     Object.assign(frames.at(-1)!.response as object, metadata);
-    const { message } = await replay("azure", frames, [input]);
-    assert.equal(message.stopReason, expected, JSON.stringify([metadata, message.rawStopReason, message.errorMessage]));
+    const { message } = await replay("azure", frames, [task], calls);
+    assert.equal(message.stopReason, "error", JSON.stringify([metadata, message.rawStopReason, message.errorMessage]));
     assert.equal(message.usage.output, 80);
   }
 });

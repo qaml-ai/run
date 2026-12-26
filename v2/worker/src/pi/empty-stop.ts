@@ -1,20 +1,4 @@
-import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
-import { userMessagePrefix } from "./run-input-markers.ts";
-
-// V2-L104. Only the leading speaker frame or stock bot notes can opt into silence.
-// camel-bots escapes the brackets in people's messages.
-export function chimeInput(messages: readonly Message[]): boolean {
-  const input = userMessagePrefix(messages.findLast(m => m.role === "user"));
-  if (!input) return false;
-  const speaker = /^The speaker's display name is ([^\r\n]{1,80}?)\. This is an unprompted chime\. Their message:/.exec(input);
-  if (speaker) return !speaker[1]!.includes("Their message:");
-  return /^(?:⟦bot⟧ [^\r\n]*\r?\n)*⟦bot⟧ Nobody asked you, but you may join in\.[^\r\n]*answer only: \(skip\)/.test(input) ||
-    /^Nobody asked you, but you may join in\.[^\r\n]*answer only: \(skip\)/.test(input);
-}
-
-// Only the stream sees the original provider verdicts. Persist the decision with
-// this specific answer so settlement after eviction needs no prompt heuristics.
-export const CHIME_SILENCE = "camelrun.chime_silence";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 
 type Fields = Record<string, unknown>;
 function fields(value: unknown): Fields {
@@ -53,6 +37,7 @@ function unsafe(value: unknown): boolean {
 export class BlankStopEvidence {
   private terminal = false;
   private suspect = false;
+  private combinedStop?: string;
 
   observe(event: unknown) {
     if (this.suspect) return;
@@ -68,7 +53,13 @@ export class BlankStopEvidence {
       if (!this.terminal) this.suspect = true;
     } else if (Array.isArray(e.choices)) {
       if (e.choices.length > 1) this.suspect = true;
-      this.terminal ||= e.choices.length === 1 && fields(e.choices[0]).finish_reason === "stop";
+      const choice = fields(e.choices[0]);
+      if (choice.finish_reason === "stop") {
+        this.terminal = true;
+        // Pi joins OpenRouter's normalized and native reasons in rawStopReason.
+        const native = choice.native_finish_reason;
+        if (typeof native === "string" && natural.has(native)) this.combinedStop = `stop.${native}`;
+      }
     } else if (e.type === "message_delta") {
       this.terminal ||= fields(e.delta).stop_reason === "end_turn";
     } else if (Array.isArray(e.candidates)) {
@@ -79,6 +70,7 @@ export class BlankStopEvidence {
 
   clean(message: AssistantMessage): boolean {
     return this.terminal && !this.suspect && !message.errorMessage &&
-      (!message.rawStopReason || natural.has(message.rawStopReason)) && !unsafe(message.content) && !unsafe(message.diagnostics);
+      (!message.rawStopReason || natural.has(message.rawStopReason) || message.rawStopReason === this.combinedStop) &&
+      !unsafe(message.content) && !unsafe(message.diagnostics);
   }
 }

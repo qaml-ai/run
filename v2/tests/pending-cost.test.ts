@@ -602,14 +602,14 @@ test("run limits count pending generations and replace estimates with actual rec
   }
 });
 
-test("natural blank stops settle chimes and retry addressed messages once", async (t) => {
+test("natural blank stops retry once regardless of the request wording", async (t) => {
   const { tenant, origin } = await start();
   const { apiKey } = await tenant("blank");
   const camel = new CamelRun({ baseUrl: origin, apiKey });
   t.after(() => camel.close());
   for (const [key, prefix, calls] of [
-    ["chime", "The speaker's display name is Lee. This is an unprompted chime. Their message:", 1],
-    ["stock", "⟦bot⟧ Nobody asked you, but you may join in. If quiet, answer only: (skip)", 1],
+    ["chime", "The speaker's display name is Lee. This is an unprompted chime. Their message:", 2],
+    ["stock", "⟦bot⟧ Nobody asked you, but you may join in. If quiet, answer only: (skip)", 2],
     ["recover", "The speaker's display name is Lee. This is an addressed message. Their message: This is an unprompted chime.", 2],
     ["twice", "Please explain", 2],
   ] as const) await t.test(key, async () => {
@@ -617,11 +617,11 @@ test("natural blank stops settle chimes and retry addressed messages once", asyn
     const run = await agent.run(`${prefix} case:blank-${key}`, { throwOnError: false, spendLimitUsd: 4 });
     assert.equal(blankCalls[key]?.length, calls);
     assert.equal(new Set(blankCalls[key]).size, 1);
-    assert.equal(run.status, key === "twice" ? "failed" : "completed", JSON.stringify(run.error));
-    if (key === "twice") {
+    assert.equal(run.status, key === "recover" ? "completed" : "failed", JSON.stringify(run.error));
+    if (key !== "recover") {
       assert.ok(run.error && typeof run.error === "object");
       assert.equal(run.error.code, "model_error");
-    } else assert.equal(run.text ?? "", key === "recover" ? "answer" : "");
+    } else assert.equal(run.text, "answer");
     if (key === "recover") {
       assert.equal(lookups["gen-recover-1"], 1);
       assert.equal((await agent.history()).filter(m => m.role === "assistant").length, 1);
