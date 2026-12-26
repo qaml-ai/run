@@ -22,7 +22,8 @@ async function sample(events: unknown[], gate = "", change: Partial<AssistantMes
   let requests = 0, claims = 0, discards = 0;
   const streams = wrapStreamsWithOverrides({
     stream() { throw new Error("unexpected stream"); },
-    streamSimple(_, _context, options) {
+    streamSimple(requested, _context, options) {
+      assert.equal(requested.provider + "/" + requested.id, "azure/gpt-6-luna");
       requests++;
       const provider = createAssistantMessageEventStream();
       for (const event of events) void options!.onProviderStreamEvent!(event, model);
@@ -69,6 +70,52 @@ async function sample(events: unknown[], gate = "", change: Partial<AssistantMes
   return { requests, claims, discards, result, records };
 }
 
+const pending = { type: "response.in_progress", response: { content_filters: null } };
+
+test("Azure null snapshots allow one same-model resend after a safe reasoning-only completion", async () => {
+  const safe = { filtered: false, severity: "safe" };
+  const categories = { hate: safe, sexual: safe, violence: safe, self_harm: safe };
+  const content_filters = [
+    { blocked: false, source_type: "prompt", content_filter_results: { ...categories, jailbreak: { filtered: false, detected: false } } },
+    { blocked: false, source_type: "completion", content_filter_results: { ...categories, protected_material_text: { filtered: false, detected: false } } },
+  ];
+  const reasoning = { type: "reasoning", encrypted_content: "PRIVATE_REASON" };
+  const part = { type: "output_text", text: "" };
+  const message = { type: "message", status: "completed", content: [part] };
+  const { requests, claims, discards, records, result } = await sample([
+    { type: "response.created", response: { content_filters: null } }, pending,
+    { type: "response.output_item.added", item: reasoning },
+    { type: "response.output_item.done", item: reasoning },
+    { type: "response.output_item.added", item: { type: "message", status: "in_progress", content: [] } },
+    { type: "response.content_part.added", part },
+    { type: "response.output_text.done", text: "" },
+    { type: "response.content_part.done", part },
+    { type: "response.output_item.done", item: message },
+    completed({ content_filters, output: [reasoning, message], usage: { output_tokens: 125, output_tokens_details: { reasoning_tokens: 125 } } }),
+  ], "", {
+    content: [...blank.content, { type: "text", text: "" }],
+    usage: { ...blank.usage, output: 125, reasoning: 125, totalTokens: 135 },
+  });
+  assert.deepEqual([requests, claims, discards], [2, 1, 1]);
+  assert.equal(result.errorMessage, undefined);
+  assert.deepEqual(records.map(r => r.code), ["claimed_and_resent"]);
+  const { parts, outputTokens, reasoningTokens, filters } = records[0]!.data;
+  assert.deepEqual([parts, outputTokens, reasoningTokens], [["thinking", "text"], 125, 125]);
+  assert.deepEqual(filters, [{ content_filters }]);
+});
+
+test("null filter fields act like absent fields for retry and prior-answer recovery", async () => {
+  for (const key of ["content_filters", "content_filter_results", "content_filter_result", "prompt_filter_results"]) {
+    const { requests, records } = await sample([{ type: "response.in_progress", response: { [key]: null } }, completed()]);
+    assert.equal(requests, 2, key);
+    assert.deepEqual(records.map(r => r.code), ["claimed_and_resent"]);
+    assert.deepEqual(records[0]!.data.filters, []);
+  }
+  const { requests, records } = await sample([pending, completed()], "prior");
+  assert.equal(requests, 1);
+  assert.deepEqual(records.map(r => r.code), ["recovered_prior_answer"]);
+});
+
 test("first evidence veto survives later clean events, with only allowlisted fields", async () => {
   const filters = (category: string, value: object) => ({ content_filters: [{ source: "prompt" }, {
     source_type: "completion", blocked: false, content_filter_results: { [category]: value },
@@ -77,7 +124,10 @@ test("first evidence veto survives later clean events, with only allowlisted fie
     [[completed(filters("hate", { filtered: false, severity: "low" }))], "unsafe_severity", "response.content_filters[1].content_filter_results.hate.severity", "low"],
     [[completed(filters("jailbreak", { detected: null }))], "unsafe_detected", "response.content_filters[1].content_filter_results.jailbreak.detected", null],
     [[completed(filters("PRIVATE_CATEGORY", { detected: "PRIVATE_FLAG" }))], "unsafe_detected", "response.content_filters[1].content_filter_results.other.detected", "other"],
-    [[{ type: "response.in_progress", response: { content_filters: null } }, completed()], "unsafe_content_filters", "response.content_filters", null],
+    [[pending, completed({ content_filters: [{ blocked: true }] })], "unsafe_blocked", "response.content_filters[0].blocked", true],
+    [[{ type: "response.created", response: { content_filters: "PRIVATE_FILTER" } }, pending, completed()], "unsafe_content_filters", "response.content_filters", "other"],
+    [[completed({ content_filter_results: { hate: null } })], "invalid_filter_entry", "response.content_filter_results.hate", null],
+    [[completed({ content_filters: [null] })], "invalid_filter_entry", "response.content_filters[0]", null],
     [[{ type: "response.content_filter_results" }, completed()], "unsafe_type", "type", "response.content_filter_results"],
     [[completed({ output: [{ type: "message", content: [{ type: "PRIVATE_PART" }] }] })], "content_part_type", "response.output[0].content[0].type", "other"],
   ] as const) {

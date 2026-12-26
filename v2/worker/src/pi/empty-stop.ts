@@ -46,6 +46,11 @@ function at(prefix: string, issue: Issue): Issue {
   return issue;
 }
 
+// Azure snapshots can precede filter evaluation. Null fields carry no evidence, but null entries still veto.
+function hasFilter(v: Fields, key: string) {
+  return key in v && v[key] !== null;
+}
+
 // Return the first veto in predicate order. Only fixed field names and known filter categories enter paths.
 function unsafe(value: unknown): Issue | undefined {
   if (Array.isArray(value)) {
@@ -73,7 +78,7 @@ function unsafe(value: unknown): Issue | undefined {
   }
   if (v.status != null && !["completed", "in_progress", "queued"].includes(String(v.status))) return veto("status");
   for (const key of filters) {
-    if (!(key in v)) continue;
+    if (!hasFilter(v, key)) continue;
     const result = v[key];
     if (!result || typeof result !== "object") return veto(key);
     const entries = Object.entries(result);
@@ -139,7 +144,7 @@ export class BlankStopEvidence {
     }
     for (const source of [e, e.response, Array.isArray(e.choices) && e.choices[0]]) {
       if (!source || typeof source !== "object") continue;
-      for (const key of filters) if (key in source && this.annotations.size < 3) {
+      for (const key of filters) if (hasFilter(fields(source), key) && this.annotations.size < 3) {
         const data = JSON.stringify({ [key]: annotation(fields(source)[key]) });
         this.annotations.add(data.length <= 1600 ? data : '{"truncated":true}');
       }
