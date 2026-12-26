@@ -24,6 +24,7 @@ import {
   type ToolExecutionApi,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj, opt, str } from "@earendil-works/pi-schema";
 import { isClassAParkedCall, LongMcpCalls, type CodemodeBarrierCallState } from "../worker/src/lib/codemode-park-policy.ts";
@@ -35,6 +36,7 @@ import { CHUNK, FETCH_BYTES } from "../codemode-sandbox/src/guest.ts";
 import { fetchGlobals } from "../worker/src/pi/codemode-bytes.ts";
 import { createCamelRunCodemodeExtension } from "../worker/src/pi/codemode-extension.ts";
 import {
+  createCamelRunCodingExtension,
   createCamelRunHumanExtension,
   createCamelRunBillingExtension,
   createCamelRunDelegateExtension,
@@ -261,6 +263,60 @@ async function hintHarness(t: TestContext) {
   };
   return { run, posts };
 }
+
+test("codemode accepts bare commands only for built-in bash and replays them once", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "camelrun-bash-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const models = await buildPiModels({ env: makeBaseEnv(), tenantId: "tnt_bash", credentialLookup: async () => null });
+  const registry = createRegistry();
+  const inputs: HumanInputRequiredEvent[] = [];
+  const coding = createCamelRunCodingExtension();
+  registry.install(coding);
+  registry.install(createCamelRunHumanExtension({ onInputRequired: ev => { inputs.push(ev); } }));
+  registry.install(createCamelRunCodemodeExtension({ remote: makeTrackedRemote(await wasmPromise).remoteFactory }));
+  const harness = await Harness.open(new MemoryStorage(), {
+    models, registry, env: () => new NodeExecutionEnv({ cwd }),
+  }, BACKGROUND_CONTEXT);
+  t.after(() => harness.close(BACKGROUND_CONTEXT));
+  const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: { provider: "mock", modelId: "default" } } });
+  const submit = (code: string) =>
+    root.submit({ type: "input", content: `[CALL:codemode ${JSON.stringify({ code })}] done` }, BACKGROUND_CONTEXT);
+  const result = async () => lastToolResultText((await root.context(BACKGROUND_CONTEXT)).messages);
+  const run = async (code: string) => {
+    await (await submit(code)).wait(BACKGROUND_CONTEXT);
+    return result();
+  };
+
+  const bare = await run('return tools.bash("printf bare > log")');
+  assert.equal(bare.isError, false, bare.text);
+  const object = await run('return tools.bash({ command: "printf object >> log", timeout: 5 })');
+  assert.equal(object.isError, false, object.text);
+  assert.equal(readFileSync(join(cwd, "log"), "utf8"), "bareobject");
+  for (const arg of ["42", "true", "[]", "{ command: {} }", "{ timeout: 1 }"]) {
+    const invalid = await run(`return tools.bash(${arg})`);
+    assert.ok(invalid.isError, arg + invalid.text);
+    assert.match(invalid.text, /Validation failed for tool "bash"/);
+  }
+
+  const sub = await submit('await tools.bash("printf once >> log"); await tools.ask_human({ question: "Go?" })');
+  await waitFor(() => !harness.wake().active && inputs.length === 1);
+  // Shadow bash with a custom tool using the same schema. Replay must use the recorded key.
+  const bash = coding.tools!.find(tool => tool.name === "bash")!;
+  registry.install(defineExtension({
+    name: "camelrun-custom-and-web",
+    tools: [{ ...bash, async execute() { return { output: [{ type: "text", text: "custom" }] }; } }],
+  }));
+  const input = inputs[0]!;
+  await harness.signal(input.taskId as TaskId, HumanInputSignal, input.inputId,
+    { approved: true, answer: "yes", at: Date.now() }, BACKGROUND_CONTEXT);
+  await sub.wait(BACKGROUND_CONTEXT);
+  const replay = await result();
+  assert.equal(replay.isError, false, replay.text);
+  assert.equal(readFileSync(join(cwd, "log"), "utf8"), "bareobjectonce");
+  const custom = await run('return tools.bash("echo test")');
+  assert.ok(custom.isError, custom.text);
+  assert.match(custom.text, /Validation failed for tool "bash".*expected object/s);
+});
 
 test("codemode wraps only matching bare arguments for a single required property", async t => {
   const { run, posts } = await hintHarness(t);
