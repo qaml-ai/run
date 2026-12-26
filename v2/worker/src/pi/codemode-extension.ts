@@ -587,6 +587,7 @@ async function executeParkableCodemode(
   let cryptoSeed: number[] | null = null;
   let replayDecodes = 0;
   const directMcp: string[] = [];
+  let builtinBash = false;
   const schemas = new Map<string, unknown>();
   const replayKeys = new Map<number, string | undefined>();
   const instrumentedSandbox = {
@@ -613,7 +614,9 @@ async function executeParkableCodemode(
           const value = call.args;
           if (call.target === "tool" && (Array.isArray(value) || typeof value === "string" ||
               typeof value === "number" || typeof value === "boolean")) {
-            const key = replayKeys.has(call.id) ? replayKeys.get(call.id) : singleArgumentKey(schemas.get(call.name), value);
+            const key = replayKeys.has(call.id) ? replayKeys.get(call.id)
+              : builtinBash && call.name === "bash" && typeof value === "string" ? "command"
+              : singleArgumentKey(schemas.get(call.name), value);
             if (key !== undefined) return runOptions.onCall({ ...call, args: { [key]: value } });
           }
           runOptions.onCall(call);
@@ -656,6 +659,10 @@ async function executeParkableCodemode(
         const pairs: ([string, string | null] | [null, number[]])[] = [[null, newCryptoSeed()]];
         for (const { name, parameters } of agent.callable) {
           schemas.set(name, parameters);
+          // V2-L105: Pi uses the last provider of a name. A custom bash can shadow coding-tools.
+          if (name === "bash") {
+            builtinBash = agent.extensions.findLast(ext => ext.tools?.some(tool => tool.name === name))?.name === "coding-tools";
+          }
           const namespace = declared.get(name)?.name;
           if (namespace) pairs.push([name, namespace]);
         }
