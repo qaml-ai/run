@@ -110,7 +110,8 @@ import { generationTasks, hasModelOutput, takeGeneration } from "./run-speed.ts"
 import { createMockProvider } from "./mock-provider.ts";
 import { responsesCodeTools, restoreBashTimeout } from "./responses-code-tools.ts";
 import { answerRoom } from "./output-headroom.ts";
-import { answerAfterTools, continuationReasoning, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit, withoutContinuedLengthStops } from "./length-guard.ts";
+import { BlankStopEvidence } from "./empty-stop.ts";
+import { EMPTY_STOP_ERROR, answerAfterTools, continuationReasoning, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit, withoutContinuedLengthStops } from "./length-guard.ts";
 import { classifyStreamGuardError, guardMessage, maxTurnOutputTokens, MODEL_STREAM_STALLED_PREFIX, repeatedBashCommand, RunawayOutputGuard, type RunawayTrip } from "./runaway-guard.ts";
 import { payloadHasTools, stripToolsForStructuredOutput } from "./structured-output.ts";
 
@@ -1017,6 +1018,8 @@ export interface BlockedImagesStore {
 
 export interface RunStreamLimitsSnapshot {
   balanceExhausted?: boolean;
+  toolsRan?: boolean;
+  blankRetryTask?: number;
   spendLimitUsd: number | null;
   priorRunSpendUsd: number;
   maxOutputTokens: number | null;
@@ -1029,6 +1032,8 @@ export interface RunStreamLimitsSnapshot {
 type StreamRetry = { attempt: number; channel: RunawayTrip["channel"]; reason: string };
 
 interface StreamHooks {
+  claimBlankRetry?: (taskId?: number) => boolean;
+  checkRetryFunds?: () => Promise<void>;
   onPartial?: (taskId: number, message: AssistantMessage | null) => void;
   onRunawayRetry?: (retry: StreamRetry) => void;
   getRunStreamLimits?: () => RunStreamLimitsSnapshot | null;
@@ -1488,6 +1493,7 @@ export function wrapStreamsWithOverrides(
       let reasoningRetryError: string | undefined;
       let originRetries = 0;
       let repetitionRetries = 0;
+      let blankRetried = false;
       // MONEY: usage a refused attempt reported (an image the provider's filter rejected after reading the request)
       // rides on the response that ends the call, so the billing hook meters both attempts, once (#1441).
       let carried: AssistantMessage | undefined;
@@ -1543,6 +1549,8 @@ export function wrapStreamsWithOverrides(
           let repetition: RunawayTrip | undefined;
           let partialTimer: ReturnType<typeof setTimeout> | undefined;
           let chatRefusal = false;
+          let retryBlank = false;
+          const evidence = new BlankStopEvidence();
           const callerStreamEvent = attemptOptions?.onProviderStreamEvent;
           const turnAbort = new AbortController();
           // Cancel the transport now, but drain queued provider errors and usage before abandoning the iterator.
@@ -1560,6 +1568,9 @@ export function wrapStreamsWithOverrides(
           let lastPartial: AssistantMessage | undefined;
           let adaptedContext = context;
           const limits = imageStorage.getRunStreamLimits?.();
+          const textOnly = (blankRetried || (taskId !== undefined && limits?.blankRetryTask === taskId)) &&
+            (limits?.toolsRan || context.messages.slice(context.messages.findLastIndex(m => m.role === "user") + 1)
+              .some(m => m.role === "toolResult"));
           const runawayGuard = new RunawayOutputGuard({
             maxTurnOutputTokens: limits?.maxTurnOutputTokens,
             maxRunOutputTokens: limits?.maxOutputTokens,
@@ -1576,6 +1587,7 @@ export function wrapStreamsWithOverrides(
             signal: turnAbort.signal,
             onProviderStreamEvent: async (data: unknown, eventModel: Model<Api>) => {
               timers.resetIdle();
+              evidence.observe(data);
               const raw = data as { id?: unknown; response?: { id?: unknown } } | null;
               const id = raw?.response?.id ?? raw?.id;
               if (typeof id === "string" && id) streamResponseId = id;
@@ -1593,7 +1605,11 @@ export function wrapStreamsWithOverrides(
             const seenToolCalls = new Set<string>();
             turnAbort.signal.throwIfAborted();
             const adapted = await untilAborted(adapt(
-              attemptModel, context, observedOptions,
+              attemptModel, textOnly ? {
+                ...context,
+                messages: context.messages.map(m => m.role === "system"
+                  ? { ...m, toolsAdded: undefined, toolsRemoved: undefined } : m),
+              } : context, observedOptions,
               attempt === 0 ? undefined : new Set(included),
               attemptIncluded,
             ), turnAbort.signal);
@@ -1649,7 +1665,7 @@ export function wrapStreamsWithOverrides(
                 ev.type === "toolcall_start" || ev.type === "toolcall_delta" || ev.type === "toolcall_end"
               ) {
                 if (adapted.customBash && ev.type === "toolcall_end") restoreBashTimeout(ev.toolCall);
-                if (imageStorage.onToolCallStart) {
+                if (!textOnly && imageStorage.onToolCallStart) {
                   const toolName =
                     ev.type === "toolcall_end"
                       ? ev.toolCall?.name
@@ -1707,8 +1723,14 @@ export function wrapStreamsWithOverrides(
               }
             }
             if (!failure && finalMsg) {
-              const prior = isBlankStop(finalMsg) ? answerAfterTools(context.messages) : undefined;
-              const detail = chatRefusal ? "Provider content_filter: the model refused the request." : invalidTurn(finalMsg, prior);
+              // V2-L104. Both tool-answer recovery and retry require a verified natural stop.
+              const cleanBlank = isBlankStop(finalMsg) && !chatRefusal && evidence.clean(finalMsg) && !turnAbort.signal.aborted;
+              const prior = cleanBlank ? answerAfterTools(context.messages) : undefined;
+              let detail = chatRefusal ? "Provider content_filter: the model refused the request." : invalidTurn(finalMsg, prior);
+              retryBlank = cleanBlank && detail === EMPTY_STOP_ERROR && !blankRetried;
+              if (!detail && textOnly && finalMsg.content.some(part => part.type === "toolCall")) {
+                detail = EMPTY_STOP_ERROR;
+              }
               if (detail) {
                 // Fail before pi commits the answer or a successful retry quarantines images. Keep usage.
                 const content = finalMsg.content.filter((part) => part.type !== "toolCall");
@@ -1759,14 +1781,16 @@ export function wrapStreamsWithOverrides(
             }
             applyEstimatedStreamUsage(failure.error, repetition?.estimatedOutputTokens ?? runawayGuard.estimatedOutputTokens, adaptedContext, attemptModel,
               lastPartial?.responseId || streamResponseId);
-            if (repetition) {
+            if (repetition || (retryBlank && !stall)) {
               if (taskId !== undefined) imageStorage.onPartial?.(taskId, null);
-              // V2-L40. Two fresh samples, no prompt changes. Share the budget across image and
-              // transport retries. Only a run with a meter may discard a billable response.
+              // V2-L40, V2-L104. Two fresh samples for repetition, one for a clean blank.
+              // Only a run with a meter may discard a billable response.
               if (limits && (taskId !== undefined || !imageStorage.onPartial) && imageStorage.onAbortedUsage &&
-                  repetitionRetries < 2 && !callerSignal?.aborted) {
+                  !callerSignal?.aborted && (repetition ? repetitionRetries < 2 : imageStorage.claimBlankRetry?.(taskId))) {
                 withCarried(failure.error);
                 await imageStorage.onAbortedUsage(failure.error, true);
+                callerSignal?.throwIfAborted();
+                if (!repetition) await imageStorage.checkRetryFunds?.();
                 callerSignal?.throwIfAborted();
                 const now = imageStorage.getRunStreamLimits?.();
                 if (!now) throw new Error("Run ended during model retry");
@@ -1777,8 +1801,10 @@ export function wrapStreamsWithOverrides(
                 if (now.maxOutputTokens !== null && now.priorRunOutputTokens >= now.maxOutputTokens) {
                   throw new Error(guardMessage(`output_limit_exceeded: Run output limit reached (${now.priorRunOutputTokens} >= ${now.maxOutputTokens} tokens)`));
                 }
-                repetitionRetries++;
-                imageStorage.onRunawayRetry?.({ attempt: repetitionRetries + 1, channel: repetition.channel, reason: repetition.message });
+                if (repetition) {
+                  repetitionRetries++;
+                  imageStorage.onRunawayRetry?.({ attempt: repetitionRetries + 1, channel: repetition.channel, reason: repetition.message });
+                } else blankRetried = true;
                 held.length = 0;
                 attemptIncluded.length = 0;
                 emittedOutput = false;
@@ -1856,7 +1882,7 @@ export function wrapStreamsWithOverrides(
               await sleep(delayMs, options?.signal);
               continue;
             }
-            const willRetry = !guarded && canCarry && attempt === 0 && Boolean(imageStorage.blockedImages) &&
+            const willRetry = !(finalMsg && isBlankStop(finalMsg)) && !guarded && canCarry && attempt === 0 && Boolean(imageStorage.blockedImages) &&
               included.length > 0 && !emittedOutput && !aborted && isRetryableWithoutImagesError(errMsg);
             if (!aborted) logError(errMsg, willRetry);
             if (willRetry) {
@@ -2022,6 +2048,8 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     getRunStreamLimits: options.getRunStreamLimits,
     onAbortSettling: options.onAbortSettling,
     onAbortedUsage: options.onAbortedUsage,
+    claimBlankRetry: options.claimBlankRetry,
+    checkRetryFunds: options.checkRetryFunds,
     onRunawayRetry: options.onRunawayRetry,
     onPartial: options.onPartial,
     getBillingMode: options.getBillingMode,
@@ -2631,6 +2659,8 @@ export async function* streamPiModel(
     getBillingMode: () => req.billingMode ?? "",
     getRunId: () => req.runId,
     getRunStreamLimits: req.getRunStreamLimits,
+    // Stateless generations have no durable task to resume.
+    claimBlankRetry: req.onDiscard ? () => true : undefined,
     onAbortedUsage: req.onDiscard && ((message, discarded) => {
       if (discarded) return req.onDiscard!(meteredResponse(`${ref.provider}/${ref.modelId}`, message, req.billingMode === "byok"));
     }),

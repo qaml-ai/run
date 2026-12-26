@@ -27,6 +27,7 @@ let graderAttempts = 0;
 let modelsCalls = 0;
 let modelsFail = false;
 let compactionAttempts = 0;
+const blankCalls: Record<string, string[]> = {};
 let runawayAttempts = 0;
 
 function chatStream(prompt: string): Response {
@@ -81,6 +82,12 @@ async function fakeOpenRouter(request: Request): Promise<Response> {
   if (url.pathname === "/api/v1/chat/completions") {
     const body = (await request.json()) as { model?: string; messages?: Array<{ content?: unknown }> };
     const prompt = JSON.stringify(body.messages ?? []);
+    const blank = prompt.match(/case:blank-(\w+)/)?.[1];
+    if (blank) {
+      const attempt = (blankCalls[blank] ??= []).push(prompt);
+      if (blank === "recover" && attempt === 1) return generation("gen-recover-1", "stop", undefined, "  ");
+      return generation(`gen-${blank}-${attempt}`, "stop", 0.01, blank === "recover" && attempt === 2 ? "answer" : "");
+    }
     if (prompt.includes("case:runaway")) {
       const id = "gen-runaway-" + ++runawayAttempts;
       if (runawayAttempts > 2) return generation(id, "stop");
@@ -128,6 +135,8 @@ async function fakeOpenRouter(request: Request): Promise<Response> {
   if (url.pathname === "/api/v1/generation") {
     const id = url.searchParams.get("id") ?? "";
     lookups[id] = (lookups[id] ?? 0) + 1;
+    // The fresh balance is below the settled charge, but still funds the retry.
+    if (id === "gen-recover-1") return Response.json({ data: { id, total_cost: 3 } });
     if (outcomeCosts.has(id)) return Response.json({ data: { id, total_cost: outcomeCosts.get(id) } });
     if (id.startsWith("spend-") && (!id.endsWith("-lag") || lookups[id] > 1)) {
       return Response.json({ data: { id, total_cost: id.endsWith("-high") ? 0.17 : 0.037 } });
@@ -591,4 +600,34 @@ test("run limits count pending generations and replace estimates with actual rec
       assert.equal(lookups[id], scenario === "lag" ? 2 : 1);
     });
   }
+});
+
+test("natural blank stops retry once regardless of the request wording", async (t) => {
+  const { tenant, origin } = await start();
+  const { apiKey } = await tenant("blank");
+  const camel = new CamelRun({ baseUrl: origin, apiKey });
+  t.after(() => camel.close());
+  for (const [key, prefix, calls] of [
+    ["chime", "The speaker's display name is Lee. This is an unprompted chime. Their message:", 2],
+    ["stock", "⟦bot⟧ Nobody asked you, but you may join in. If quiet, answer only: (skip)", 2],
+    ["recover", "The speaker's display name is Lee. This is an addressed message. Their message: This is an unprompted chime.", 2],
+    ["twice", "Please explain", 2],
+  ] as const) await t.test(key, async () => {
+    const agent = await camel.agents.upsert(key, { model: PRICED, builtins: [] });
+    const run = await agent.run(`${prefix} case:blank-${key}`, { throwOnError: false, spendLimitUsd: 4 });
+    assert.equal(blankCalls[key]?.length, calls);
+    assert.equal(new Set(blankCalls[key]).size, 1);
+    assert.equal(run.status, key === "recover" ? "completed" : "failed", JSON.stringify(run.error));
+    if (key !== "recover") {
+      assert.ok(run.error && typeof run.error === "object");
+      assert.equal(run.error.code, "model_error");
+    } else assert.equal(run.text, "answer");
+    if (key === "recover") {
+      assert.equal(lookups["gen-recover-1"], 1);
+      assert.equal((await agent.history()).filter(m => m.role === "assistant").length, 1);
+    }
+    assert.equal(run.usage.outputTokens, 80 * calls);
+    const { responses } = await agent.getRun(run.id, { include: "responses" });
+    assert.deepEqual(responses?.map(r => r.responseId), Array.from({ length: calls }, (_, i) => `gen-${key}-${i + 1}`));
+  });
 });

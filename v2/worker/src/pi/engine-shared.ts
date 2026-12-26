@@ -207,6 +207,7 @@ export interface ActiveRunTracker {
   generationTaskId: number | null;
   generationAttempt: number;
   discardedResponses?: number;
+  blankRetryTask?: number;
   generationTextStart: number;
   attemptTextStart: number;
   partialTextLen: number;
