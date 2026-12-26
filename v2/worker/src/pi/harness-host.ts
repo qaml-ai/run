@@ -17,7 +17,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { nextBoundary, type AlarmJobs } from "../lib/alarm-jobs.ts";
-import { ToolAnswerScan, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit } from "./length-guard.ts";
+import { EMPTY_STOP_ERROR, ToolAnswerScan, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit } from "./length-guard.ts";
 
 const BG = BACKGROUND_CONTEXT;
 
@@ -107,6 +107,7 @@ export type PiOperationResult =
     };
 
 export interface PiHarnessHostOptions {
+  readonly onCommittedBlank?: (runId: string, message: import("@earendil-works/pi-ai").AssistantMessage) => void;
   readonly ctx: DurableObjectState;
   readonly jobs: AlarmJobs;
   /** Opens pi over `storage`. Pass `onWake` on to `Harness.open`. */
@@ -159,6 +160,7 @@ interface OpenAttempt {
 export class PiHarnessHost {
   private readonly ctx: DurableObjectState;
   private readonly jobs: AlarmJobs;
+  private readonly onCommittedBlank: PiHarnessHostOptions["onCommittedBlank"];
   private readonly openPi: PiHarnessHostOptions["open"];
   private readonly beforeResume: PiHarnessHostOptions["beforeResume"];
   private readonly isDestroying: () => boolean;
@@ -176,6 +178,7 @@ export class PiHarnessHost {
   private wasActive = false;
 
   constructor(options: PiHarnessHostOptions) {
+    this.onCommittedBlank = options.onCommittedBlank;
     this.ctx = options.ctx;
     this.jobs = options.jobs;
     this.openPi = options.open;
@@ -580,6 +583,9 @@ export class PiHarnessHost {
       prior = scan.answer;
     }
     const detail = invalidTurn(answer, prior);
+    if (detail === EMPTY_STOP_ERROR) {
+      try { this.onCommittedBlank?.(operationId, answer); } catch {}
+    }
     if (detail) return { operationId, status: "unanswered", reason: "model_error", detail };
     return {
       operationId,

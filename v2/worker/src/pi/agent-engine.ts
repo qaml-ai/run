@@ -1,3 +1,4 @@
+import { blankDecision } from "./blank-stop-analytics.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, type Conversation, type EntryId, type EntryRecord, type Registry } from "@earendil-works/pi-durable";
@@ -112,6 +113,11 @@ export class PiAgentEngine {
       },
     });
     this.harness = new PiHarnessHost({
+      onCommittedBlank: (runId, message) => {
+        const cfg = host.getConfig();
+        blankDecision({ analytics: host.env, tenantId: cfg.tenantId, agentId: cfg.id, getRunId: () => runId },
+          `${message.provider}/${message.model}`, message, false)("skipped:committed_validation");
+      },
       ctx: host.ctx,
       jobs: host.alarmJobs,
       isDestroying: () => host.isDestroying(),

@@ -654,3 +654,39 @@ test("blank retry claim survives tracker eviction before the second request", (t
   assert.equal(claimBlankRetry(engine, 42), false);
   assert.equal(claimBlankRetry(engine, 43), false);
 });
+
+test("committed blank validation records the operation without retrying", async t => {
+  const { engine } = repoAgent(t);
+  const points: string[][] = [];
+  engine.host.env.ANALYTICS = { writeDataPoint(point) {
+    if (point?.blobs?.[0] === "blank_stop_decision") points.push(point.blobs as string[]);
+  } };
+  const answer = { role: "assistant", provider: "azure", model: "gpt-6-luna", stopReason: "stop", content: [] };
+  Object.assign(engine.harness, { rootConversation: async () => ({
+    id: 1, entries: async () => ({ items: [{ id: 2, model: [answer] }] }),
+  }), open: async () => ({
+    storage: { submissionByRequest: async () => ({ id: 1 }) },
+    pi: { submission: async () => ({ wait: async () => ({ status: "done", entry: 1, answer: 2 }) }) },
+  }) });
+  assert.deepEqual(await engine.harness.wait("run_committed"), {
+    operationId: "run_committed", status: "unanswered", reason: "model_error",
+    detail: "The model stopped without producing an answer or a tool call.",
+  });
+  assert.deepEqual(points[0]!.slice(3, 7), ["run_committed", "recorded", "azure/gpt-6-luna", "skipped:committed_validation"]);
+});
+
+test("blank claim reports the first durable veto without changing the claim", t => {
+  const { a } = makeAgent(t, {} as Env);
+  const engine = a.ensurePiEngine() as unknown as Engine;
+  const reasons: string[] = [];
+  const denied = (reason: string) => reasons.push(reason);
+  assert.equal(claimBlankRetry(engine, 42, denied), false);
+  insertRunRow(a, { id: "blank", status: "running", startedAt: Date.now() });
+  a.ctx.storage.sql.exec("UPDATE runs SET baseline_entry_id = 0 WHERE id = 'blank'");
+  assert.equal(claimBlankRetry(engine, 42, denied), true);
+  assert.equal(claimBlankRetry(engine, 43, denied), false);
+  engine.activeTracker!.aborted = true;
+  assert.equal(claimBlankRetry(engine, 43, denied), false);
+  assert.equal(engine.activeTracker!.blankRetryTask, 42);
+  assert.deepEqual(reasons, ["no_tracker", "already_claimed", "tracker_aborted"]);
+});

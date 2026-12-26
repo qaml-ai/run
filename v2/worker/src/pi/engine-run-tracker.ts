@@ -388,10 +388,19 @@ export async function waitForActiveSettlement(t: Engine): Promise<void> {
 
 // V2-L104. Claim before awaiting billing or sending another request. One per run,
 // including after Pi resumes the same generation in a fresh Durable Object.
-export function claimBlankRetry(t: Engine, taskId: number): boolean {
+export function claimBlankRetry(t: Engine, taskId: number, denied?: (reason: import("./blank-stop-analytics.ts").ClaimDenial) => void): boolean {
   const tracker = getOrRehydrateActiveTracker(t);
-  if (!tracker || tracker.aborted || tracker.settled || tracker.lastEntryId === null ||
-      tracker.baselineEntryId === null || tracker.blankRetryTask !== undefined) return false;
+  if (!tracker) {
+    denied?.("no_tracker");
+    return false;
+  }
+  const reason = tracker.aborted ? "tracker_aborted" : tracker.settled ? "tracker_settled"
+    : tracker.lastEntryId === null ? "no_last_entry" : tracker.baselineEntryId === null ? "no_baseline"
+    : tracker.blankRetryTask !== undefined ? "already_claimed" : undefined;
+  if (reason) {
+    denied?.(reason);
+    return false;
+  }
   tracker.blankRetryTask = taskId;
   persistTrackerProgress(t, tracker);
   return true;

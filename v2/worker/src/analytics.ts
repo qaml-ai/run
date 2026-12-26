@@ -12,6 +12,7 @@ export type CamelRunAnalyticsEventName =
   | "run_cancelled"
   | "run_report_flush"
   | "model_stream_error"
+  | "blank_stop_decision"
   | "poisoned_image_quarantined"
   | "model_reasoning_retry"
   | "model_cost_unresolved"
@@ -220,6 +221,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   run_cancelled: "cancelled",
   run_report_flush: "completed",
   model_stream_error: "error",
+  blank_stop_decision: "recorded",
   poisoned_image_quarantined: "quarantined",
   model_reasoning_retry: "error",
   model_cost_unresolved: "error",
