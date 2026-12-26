@@ -33,6 +33,7 @@ export interface DiscoveredMcpTool {
   server: McpServerSpec;
   schema: LlmToolSchema;
   exposure?: McpToolExposure;
+  callTimeoutMs?: number;
   serverSupportsTasks?: boolean;
   toolTaskSupport?: McpToolTaskSupport;
   protocolVersion?: string;
@@ -95,6 +96,7 @@ export async function discoverMcpTools(
           const qualifiedName = `${server.name}__${t.name}`;
           const isRuntimeAuth = server.auth?.type === "runtime";
           const rawExposure = isRuntimeAuth ? t._meta?.["agent-runtime/exposure"] : undefined;
+          const callTimeoutMs = isRuntimeAuth ? t._meta?.["agent-runtime/timeoutMs"] : undefined;
           const needsApproval = isRuntimeAuth && t._meta?.["agent-runtime/needsApproval"] === true;
           const exposure: McpToolExposure | undefined =
             rawExposure === "direct" || rawExposure === "both" || rawExposure === "codemode"
@@ -108,6 +110,7 @@ export async function discoverMcpTools(
             remoteName: t.name,
             server,
             ...(exposure ? { exposure } : {}),
+            ...(typeof callTimeoutMs === "number" ? { callTimeoutMs } : {}),
             ...(serverCap
               ? {
                   serverSupportsTasks: serverCap.serverSupportsTasks,
@@ -171,7 +174,7 @@ export async function invokeMcpTool(
       ...(input ? { inputResponses: { [input.key]: input.response }, requestState: input.requestState } : {}),
     },
     identity,
-    { signal },
+    { signal, declaredTimeoutMs: tool.callTimeoutMs },
   );
   if (result.resultType === "task") {
     throw apiError(

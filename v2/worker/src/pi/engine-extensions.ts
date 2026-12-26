@@ -3,6 +3,7 @@
 import { captureTool } from "../agent/otel-tools.ts";
 import { telemetryExtension } from "./telemetry.ts";
 import { builtinAllowed } from "../lib/agent-policy.ts";
+import { SLOT_RENEW_INTERVAL_MS } from "../lib/limits.ts";
 import { runCodemodeDecision } from "../decisions.ts";
 import { readReusedGitHubRepos } from "../lib/github-repos.ts";
 import type { Engine } from "./engine-context.ts";
@@ -45,7 +46,7 @@ import { allowsNoHost, urlHostAllowed } from "../lib/network-policy.ts";
 import { sandboxBuildSpec, sandboxServices } from "../lib/sandbox-env.ts";
 import type { VmPrewarmMode } from "../lib/vm-prewarm.ts";
 import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
-import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordCommitState, recordFilesChanged, recordFreeWebTool, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolKeyScope, toolTracker } from "./engine-billing.ts";
+import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordCommitState, recordFilesChanged, recordFreeWebTool, recordWebSearch, renewConcurrencySlotForCommand, renewConcurrencySlotIfDue, searchCredentials, toolKeyScope, toolTracker } from "./engine-billing.ts";
 import { prepareHistoryIndex } from "./engine-history.ts";
 import { firstOutputCallback, runSpendUsd, accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
 import { handleInputCancelled, handleInputRequired, raiseCmaThreadCreated } from "./engine-runs.ts";
@@ -1148,6 +1149,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(
       createCamelRunCodemodeExtension({
         env: t.host.env,
+        shouldParkNestedCall: call => t.longMcpCalls.shouldPark(call),
         instanceName: () => `${t.host.getConfig().id}:root`,
         models: false,
         globals: () => {
@@ -1634,7 +1636,7 @@ export function warnImagesOmitted(t: Engine, reasons: string[]): void {
   });
 }
 
-export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Promise<void> {
+export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig, signal?: AbortSignal): Promise<void> {
   const deferByDefault = true;
   // A warm tool closes over its agent config. Drop it when a credential is detached or rebound.
   const servers = cfg.mcpServers ?? [];
@@ -1657,6 +1659,13 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Prom
     const mcpExt = await createCamelRunMcpExtension({
       env: t.host.env,
       agent: cfg,
+      onLongCall(taskId, timeoutMs) {
+        const tracker = toolTracker(t);
+        if (!tracker) return;
+        const until = Date.now() + timeoutMs;
+        renewConcurrencySlotIfDue(t, tracker, until + SLOT_RENEW_INTERVAL_MS);
+        return t.longMcpCalls.start(taskId, tracker.runId, until);
+      },
       getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
       getActor: () => getOrRehydrateActiveTracker(t)?.actor,
       getOrigin: () => {
@@ -1687,7 +1696,8 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Prom
         discoveredMeta = metas;
       },
       deferByDefault,
-    });
+    }, signal);
+    signal?.throwIfAborted();
     // An unreachable MCP server is never silent. One the agent marks `deferred: false` (its tools are wanted up front)
     // fails the run at its start; a deferred one (the default: its tools load on demand) is a visible run_warning
     // naming it, and discovery is retried on the next run.

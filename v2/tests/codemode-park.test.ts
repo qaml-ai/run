@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
@@ -25,7 +26,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj, opt, str } from "@earendil-works/pi-schema";
-import type { CodemodeBarrierCallState } from "../worker/src/lib/codemode-park-policy.ts";
+import { isClassAParkedCall, LongMcpCalls, type CodemodeBarrierCallState } from "../worker/src/lib/codemode-park-policy.ts";
 import {
   CODEMODE_ATTACHMENT_TTL_MS,
   sqlAttachmentStore,
@@ -37,6 +38,7 @@ import {
   createCamelRunHumanExtension,
   createCamelRunBillingExtension,
   createCamelRunDelegateExtension,
+  createCamelRunMcpExtension,
   HumanInputSignal,
   type HumanInputRequiredEvent,
 } from "../worker/src/pi/extensions.ts";
@@ -785,6 +787,120 @@ test("codemode waits for fast non-parked Promise.all sibling before parking on p
   assert.equal(toolOut.isError, false);
   assert.match(toolOut.text, /done:alpha/);
   assert.match(toolOut.text, /confirmed/);
+});
+
+test("codemode keeps Class A parking and only adds a live extended MCP call after 15s", () => {
+  const longCalls = new LongMcpCalls();
+  const call: CodemodeBarrierCallState = {
+    taskId: 1 as TaskId, toolName: "srv__exec", startedAt: 0, now: 15_000, status: "running", abortRequested: false,
+  };
+  for (const status of ["sleeping", "waiting", "running", undefined] as const) {
+    for (const abortRequested of [true, false]) {
+      const state = { ...call, status, abortRequested };
+      assert.equal(longCalls.shouldPark(state), isClassAParkedCall(state));
+    }
+  }
+  const done = longCalls.start(call.taskId, "run", 1_620_000);
+  assert.equal(longCalls.shouldPark({ ...call, now: 14_999 }), false);
+  assert.equal(longCalls.shouldPark(call), true);
+  assert.equal(longCalls.shouldPark({ ...call, taskId: 2 as TaskId }), false);
+  assert.equal(longCalls.shouldPark({ ...call, abortRequested: true }), false);
+  assert.equal(longCalls.shouldPark({ ...call, status: undefined }), false);
+  assert.equal(longCalls.shouldPark({ ...call, now: 1_620_000 }), false);
+  done();
+  assert.equal(longCalls.shouldPark(call), false);
+});
+
+async function runParkedMcpCall(t: TestContext, outcome: "success" | "tool error" | "RPC error") {
+  const env = makeBaseEnv();
+  const signed = outcome === "tool error";
+  if (signed) {
+    env.TOOL_IDENTITY_ISSUER = "https://issuer.example.com";
+    env.TOOL_IDENTITY_PRIVATE_JWK = JSON.stringify({ ...generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" }), kid: "fixture" });
+  }
+  const agent = {
+    id: "agt_long_mcp", tenantId: "tnt_long_mcp",
+    mcpServers: [{ name: "srv", url: "https://mcp.example.com/mcp", ...(signed ? { auth: { type: "runtime" } } : {}) }],
+  } as AgentConfig;
+  const models = await buildPiModels({ env, tenantId: agent.tenantId, credentialLookup: async () => null });
+  const registry = createRegistry();
+  const reply = Promise.withResolvers<void>();
+  const longCalls = new LongMcpCalls();
+  let clock = 1_700_000_000_000;
+  let calls = 0;
+  registry.install(await createCamelRunMcpExtension({
+    env, agent,
+    onLongCall: (taskId, ms) => longCalls.start(taskId, "run", clock + ms),
+    async fetch(_input, init) {
+      if (typeof init?.body !== "string") return new Response(null, { status: 202 });
+      const { id, method, params } = JSON.parse(init.body);
+      if (id === undefined) return new Response(null, { status: 202 });
+      if (method === "initialize") {
+        const result = { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } };
+        return Response.json({ jsonrpc: "2.0", id, result });
+      }
+      if (method === "tools/list") {
+        const inputSchema = { type: "object", properties: { timeoutMs: { type: "integer" } } };
+        return Response.json({ jsonrpc: "2.0", id, result: { tools: [{ name: "exec", inputSchema }] } });
+      }
+      assert.equal(method, "tools/call");
+      assert.equal(params.arguments.timeoutMs, 900_000);
+      calls++;
+      await reply.promise;
+      assert.equal(init.signal?.aborted, false, "parking must not cancel the HTTP call");
+      if (outcome === "RPC error") {
+        return Response.json({ jsonrpc: "2.0", id, error: { code: -32603, message: "remote execution failed" } });
+      }
+      if (outcome === "tool error") {
+        return Response.json({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "project write failed" }] } });
+      }
+      return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "Command timed out after 900000ms" }] } });
+    },
+  }));
+  const remote = makeTrackedRemote(await wasmPromise);
+  registry.install(createCamelRunCodemodeExtension({
+    remote: remote.remoteFactory, barrierPollMs: 5, shouldParkNestedCall: call => longCalls.shouldPark(call),
+  }));
+  const harness = await Harness.open(new MemoryStorage(), { models, registry, now: () => clock }, BACKGROUND_CONTEXT);
+  t.after(() => {
+    reply.resolve();
+    return harness.close(BACKGROUND_CONTEXT);
+  });
+  const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: { provider: "mock", modelId: "default" } } });
+  const code = `// @options: {"timeout_ms": 900000}
+    try { return await tools.srv__exec({ timeoutMs: 900000 }); }
+    catch (error) { return "caught: " + error.message; }`;
+  const sub = await root.submit({ type: "input", content: `[CALL:codemode ${JSON.stringify({ code })}] done` }, BACKGROUND_CONTEXT);
+
+  await waitFor(() => calls === 1);
+  assert.equal(remote.stats().activeRemoteExecutions, 1);
+  clock += 16_000;
+  await waitFor(async () => (await findCodemodeTask(harness))?.state.kind === "waiting", 2_000);
+  assert.equal(remote.stats().activeRemoteExecutions, 0);
+  assert.equal(longCalls.isWaiting("run", clock), true);
+  clock += 1_000_000; // The command plus project I/O exceeds the script's active time budget.
+  reply.resolve();
+  assert.equal((await sub.wait(BACKGROUND_CONTEXT)).status, "done");
+  const result = lastToolResultText((await root.context(BACKGROUND_CONTEXT)).messages);
+  assert.equal(result.isError, false, result.text);
+  assert.equal(calls, 1, "replay must not repeat tools/call");
+  assert.equal(longCalls.isWaiting("run", clock), false);
+  assert.equal(remote.stats().remoteExecutions, 2);
+  return result.text;
+}
+
+test("codemode parks on a long MCP call and resumes once with the original HTTP result", async t => {
+  const text = await runParkedMcpCall(t, "success");
+  assert.match(text, /Command timed out after 900000ms/);
+  assert.doesNotMatch(text, /caught:/);
+});
+
+test("codemode parks on a long MCP call and lets the script catch a signed tool error on resume", async t => {
+  assert.match(await runParkedMcpCall(t, "tool error"), /caught: .*project write failed/s);
+});
+
+test("codemode parks on a long MCP call and lets the script catch an RPC error on resume", async t => {
+  assert.match(await runParkedMcpCall(t, "RPC error"), /caught: .*remote execution failed/s);
 });
 
 test("codemode handles Promise.all with two parked calls (policy: any partial wake and re-park)", async (t) => {

@@ -243,11 +243,11 @@ See [Images](../guides/images.md).
 | --- | --- |
 | A tool result the model reads | 32,000 characters; a longer one is saved whole (up to 700 KB) to `/workspace/tool-results/<toolCallId>.txt` (with `fileTools: false`, read from code) |
 | Attached tool call deadline (tools in your process) | 15 s without an answer by default; a tool's own `timeoutMs` from 1 s to 20 minutes |
-| Remote MCP server call deadline | the source's `timeoutMs` (1 s to 20 minutes), default 60 s |
+| Remote MCP server call deadline | 300 s by default. For a finite numeric `timeoutMs` tool argument above 300,000 ms, camelRun adds 12 minutes to the requested duration for I/O and delivery. A server with `auth.type = "runtime"` can declare a total deadline with `_meta["agent-runtime/timeoutMs"]` on the tool in `tools/list`. The longest budget wins. camelRun caps the transport deadline at 1,680,000 ms and passes the original arguments to the tool. |
 | OpenAPI operation deadline | the source's `timeoutMs` (1 s to 20 minutes), default 30 s |
 | Progress | each progress notification restarts a call's deadline, up to 20 minutes in all. Progress events are published at most every 250 ms per call |
 | One MCP result from the SDKs (a tool's return value) | 1 MiB of JSON |
-| A remote MCP server's response | 8 MiB |
+| A remote MCP server's response | 4 MiB |
 | An OpenAPI spec | 8 MiB; at most 1,024 operations allowed (`allowTools`) |
 | Tool sources per definition | 64 MCP servers, 64 OpenAPI specs; `allowTools`/`denyTools` at most 512 names (MCP) |
 | A file in a tool's arguments (base64, or inline as `data:`) | 4 MiB |
@@ -260,7 +260,7 @@ See [Images](../guides/images.md).
 
 | Limit | Value |
 | --- | --- |
-| Wall time | the tenant's `codeMaxTimeoutMs`: 60 s by default (120 s for admin tenants without one), at most 120 s, tool calls and waiting for capacity included. A script's first-line `timeout_ms` can only shorten it |
+| Agent codemode active time | 15 minutes. A script's first-line `timeout_ms` can shorten it. Parked waits are excluded. An idle script can park after 15 s waiting on a long MCP call. The call keeps its own deadline. |
 | CPU time | 2 s by default (`codeCpuMs`), at most 30 s per tenant. Waiting on tools does not count; the limit is enforced outside the guest |
 | Executions at once | by [usage tier](#usage-tiers) per account on each node (4 on Free, 8 on Tier 1, 16 from Tier 2; `codeConcurrency`), within the node's capacity. Excess executions wait their turn within their deadline. Admin tenants are not limited unless their entry sets it or they are prepaid |
 | Memory | a 128 MiB V8 heap (reaching it ends the execution) and 128 MiB of ArrayBuffers (past it, a `RangeError`) |
@@ -272,7 +272,7 @@ See [Images](../guides/images.md).
 `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}`.
 There is no per-call `timeoutMs` or `maxOutputCharacters` argument. File access
 uses the file tools, or `fs` on top of them. An `execute` request still takes
-`timeoutMs` (within the wall time above) and `maxOutputCharacters` (32,000 by
+`timeoutMs` and `maxOutputCharacters` (32,000 by
 default, at most 128,000).
 
 ### Workflows
@@ -372,7 +372,7 @@ Every limit is chosen for Cloudflare Workers / Durable Objects memory, SQLite ro
 | Workflow script compute time (`WF_SCRIPT_MAX_MS`) | 120 s (steps excluded) | Bounds JS compute and `wf.sleep` (max 10 s per call); time spent inside `wf.run`, `wf.agent`, `wf.bash`, `wf.tool`, and `wf.commit` does not count. |
 | Slow external call auto-park (`WF_AUTO_PARK_THRESHOLD_MS`) | `15 s` (`15,000 ms`) default, clamped `<= 20,000 ms`; `0`/`off`/`false`/`disabled` disables | A provisional `slow_call` row is written and cancelled per slow-capable call; calls still running at `WF_AUTO_PARK_THRESHOLD_MS` park and release the Codemode sandbox VM while holding the host socket under `WORKFLOW_ACTIVE_JOB`. Unrecognized values fail workflow attempts. |
 | Held `slow_call` sockets (`WF_MAX_HELD_CALLS_PER_AGENT`) | `8` concurrent held calls per agent | Caps host-held sockets and keep-alive pressure per AgentDO. |
-| Hard per-call step ceiling | `transportTimeout + 10 s` (`310 s` MCP & browser, `70 s` `wf.commit`/`web_search`/images/channel, `40 s` `web_fetch`, `20 s` sync custom URL/webhook, `timeoutSeconds + 10 s` up to `1,180 s` `wf.bash`) | Bounds wedged external sockets and normalizes transport/ceiling timeouts into catchable, journaled `tool_timeout` (`outcomeKnown: false`). |
+| Hard per-call step ceiling | `transportTimeout + 10 s` (`310 s` for browser and by default for MCP, `70 s` `wf.commit`/`web_search`/images/channel, `40 s` `web_fetch`, `20 s` sync custom URL/webhook, `timeoutSeconds + 10 s` up to `1,180 s` `wf.bash`) | Bounds wedged external sockets and normalizes transport/ceiling timeouts into catchable, journaled `tool_timeout` (`outcomeKnown: false`). |
 | Child run park threshold (`WF_CHILD_PARK_THRESHOLD_MS`) | `120 s` (`120,000 ms`) default; `wf.map` pool-drained tail shortens to `15 s` after child start; `0`/`off`/`false`/`disabled` disables | Keeps short child runs inline to avoid `2N + 1` replay wakeups while parking long children and drained `wf.map` tails as `child_run` waits for `$0` AgentDO hibernation. Unrecognized values fail workflow attempts. |
 | Workflow sandbox memory | 32 MiB | Isolate heap limit in `CODEMODE_SANDBOX`. |
 | Stored workflow record (`workflow_runs.record_json`) | 1,000,000 JSON chars | Stays safely inside Cloudflare DO SQLite's 2 MiB row limit. |

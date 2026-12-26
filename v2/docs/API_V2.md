@@ -1143,6 +1143,15 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     and moves require both. Listing `apply_patch` explicitly enables every patch operation.
     The tool accepts V4A patch text. Stored calls and codemode use `{ patch: string }`. Existing `edit` calls
     remain executable when switching models.
+  - Remote MCP `tools/call` has a 300 s transport deadline by default. A finite numeric `timeoutMs` argument above
+    300,000 ms requests a longer command. The transport adds 720,000 ms for setup, I/O, validation and delivery.
+    The server receives the original arguments. For fixed-duration tools, a server with `auth.type = "runtime"`
+    can advertise a total call budget in `tools/list` with `_meta["agent-runtime/timeoutMs"]`. The longest budget wins.
+    camelRun caps the transport deadline at 1,680,000 ms and still dispatches calls with larger values.
+    This keeps the request within a single 30-minute concurrency lease with 2 minutes left to renew.
+    The same policy covers task creation. Discovery and task polling keep their own deadlines. The `wf.tool`
+    ceiling adds 10 s. An idle codemode script can park after 15 s waiting on an extended call. Parked time
+    does not use the 15-minute active script budget. Cancelling the run still cancels the request.
   - MCP tools are deferred by default: a server's tools are not in the model request up front, and the model finds
     them with `tool_search` (each found tool then joins the request). Any deferred tool turns `tool_search` on, with
     or without `builtins: ["tool_search"]`, so **every agent with an `mcpServers` entry gets the `tool_search` tool**.

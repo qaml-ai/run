@@ -1,4 +1,5 @@
 import { normalizeRunLimitsConfig, type RunLimitsConfig } from "../lib/run-limits.ts";
+import { MAX_SLOT_RENEW_TTL_MS } from "../lib/limits.ts";
 // TenantDO agent index and definitions, run slots and leases, browser sessions, rate limits and run preparation.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import { deleteDestination, isOtelEnabled, isTerminalReport } from "./otel-storage.ts";
@@ -36,7 +37,7 @@ import type { V3SessionOptions } from "./v3.ts";
 import { assertNoStoredCredentials } from "../v3/credential-guard.ts";
 export type { V3AgentOptions, V3SessionOptions, V3ListOptions } from "./v3.ts";
 
-export const MAX_SLOT_RENEW_TTL_MS = 30 * 60_000;
+export { MAX_SLOT_RENEW_TTL_MS };
 
 export const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
 const SLOT_SWEEP_PAGE = 500;

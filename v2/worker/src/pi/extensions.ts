@@ -29,6 +29,7 @@ import {
   type HookApi,
   type JsonObject,
   type Settings,
+  type TaskId,
   type ToolExecutionApi,
   type ToolExecutionResult,
   type ToolHookCall,
@@ -66,6 +67,7 @@ import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { mintAgentToken, openSecret, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import {
   EGRESS_DEADLINES,
+  mcpCallTimeoutMs,
   ResponseTooLargeError,
 } from "../lib/egress.ts";
 import { decideMcpTaskAugmentation } from "../lib/codemode-park-policy.ts";
@@ -1745,6 +1747,8 @@ export { createSafeMcpFetch };
 export interface CamelRunMcpExtensionOptions {
   env: Env;
   agent: AgentConfig;
+  /** Register a bounded foreground wait until the call settles. */
+  onLongCall?: (taskId: TaskId, timeoutMs: number) => (() => void) | undefined;
   getRunId?: () => string;
   getActor?: () => string | undefined;
   /** A channel turn's origin, signed into the tool identity token as `origin`. */
@@ -1790,6 +1794,7 @@ function credentialsDroppedOnce(options: CamelRunMcpExtensionOptions): ((event: 
 function toDiscoveredToolMeta(d: DiscoveredMcpTool): DiscoveredMcpToolMeta {
   return {
     qualifiedName: d.qualifiedName,
+    callTimeoutMs: d.callTimeoutMs,
     remoteName: d.remoteName,
     server: d.server,
     serverSupportsTasks: d.serverSupportsTasks === true,
@@ -1893,7 +1898,7 @@ async function discoverStandardMcpTools(
           parameters,
           structuredOutputSchema: unknown(),
           ...(deferred ? { deferred: true as const } : {}),
-          async execute(args, _api, context) {
+          async execute(args, api, context) {
             const decision = decideMcpTaskAugmentation({
               serverSupportsTasks,
               toolTaskSupport,
@@ -1903,27 +1908,30 @@ async function discoverStandardMcpTools(
               throw apiError(decision.code, decision.message);
             }
             const callUrl = assertSafeWebhookUrl(server.url, options.env).toString();
+            const timeoutMs = mcpCallTimeoutMs(args);
             const callClient = new McpClient({
               name: "camelrun-v2",
               version: "2.0.0",
-              requestTimeoutMs: EGRESS_DEADLINES.mcpCallMs,
+              connectTimeoutMs: EGRESS_DEADLINES.mcpCallMs,
+              requestTimeoutMs: timeoutMs,
             });
+            const safeFetch = (ms: number) =>
+              createSafeMcpFetch(options.env, ms, fetchImpl, context.abortSignal, undefined, redirects);
+            let transportFetch = safeFetch(EGRESS_DEADLINES.mcpCallMs);
             const callTransport = new StreamableHttpTransport({
               url: callUrl,
               headers: transportHeaders(await openToolHeaders(options.env, options.agent.tenantId, { kind: "mcp", name: server.name }, server.headers)),
               ...(authProvider ? { authProvider } : {}),
               openGetStream: false,
-              fetch: createSafeMcpFetch(
-                options.env,
-                EGRESS_DEADLINES.mcpCallMs,
-                fetchImpl,
-                context.abortSignal,
-                undefined,
-                redirects,
-              ),
+              fetch: (input, init) => transportFetch(input, init),
             });
+            let finish: (() => void) | undefined;
             try {
               await callClient.connect(callTransport);
+              if (timeoutMs > EGRESS_DEADLINES.mcpCallMs) {
+                transportFetch = safeFetch(timeoutMs);
+                finish = options.onLongCall?.(api.taskId, timeoutMs);
+              }
               const result = await callClient.callTool(
                 remoteName,
                 (args ?? {}) as Record<string, unknown>,
@@ -1940,6 +1948,7 @@ async function discoverStandardMcpTools(
               if (error instanceof McpError) error.message = mcpErrorMessage(error.code, error.message);
               throw error;
             } finally {
+              finish?.();
               await callClient.close().catch(() => {});
             }
           },
@@ -2089,6 +2098,8 @@ function buildStatelessMcpTool(
         }
       }
 
+      const deadline = mcpCallTimeoutMs(args, discovered.callTimeoutMs);
+      const finish = deadline > EGRESS_DEADLINES.mcpCallMs ? options.onLongCall?.(api.taskId, deadline) : undefined;
       try {
         const res = await invokeMcpTool(
           discovered,
@@ -2149,6 +2160,8 @@ function buildStatelessMcpTool(
           signals: [HumanInputSignal.key(inputId)],
           until: expiresAt,
         };
+      } finally {
+        finish?.();
       }
     },
   }) as unknown as ToolRegistration;

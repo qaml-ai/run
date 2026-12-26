@@ -1,3 +1,7 @@
+/** A long tool call must fit in one TenantDO concurrency lease renewal, with time to renew again. */
+export const MAX_SLOT_RENEW_TTL_MS = 30 * 60_000;
+export const SLOT_RENEW_INTERVAL_MS = 120_000;
+
 /** File and image attachment budgets enforced across runs, history imports, and tool results. */
 export const FILE_LIMITS = Object.freeze({
   /** Files attached to one message, and their inline (base64) bytes in all, decoded. */
