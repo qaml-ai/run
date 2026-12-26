@@ -471,6 +471,8 @@ test("Azure retries a blank only with clean completed-event metadata", async () 
     [1, { output: [{ type: "message", content: [{ type: "refusal" }] }] }],
   ] as const) {
     const frames = wire("azure", "stop");
+    frames.unshift({ type: "response.created", response: { id: "resp_blank", content_filters: null } },
+      { type: "response.in_progress", response: { content_filters: null } });
     Object.assign(frames.at(-1)!.response as object, metadata);
     const { message } = await replay("azure", frames, [task], calls);
     assert.equal(message.stopReason, "error", JSON.stringify([metadata, message.rawStopReason, message.errorMessage]));
