@@ -15,7 +15,7 @@ const hooks = workerHooks();
 const { AgentDO, TenantDO } = await import("../worker/src/index.ts");
 const { enqueueOrRunPi, finalizeFollowers, reportStalledRuns, STALLED_RUN_FAIL_AFTER_MS, unstickRunQueue, waitForRunSettlement } = await import("../worker/src/agent/runs.ts");
 const { ensureSql } = await import("../worker/src/agent/storage.ts");
-const { reattachActiveTracker, rehydrateTracker, trackSubmissionSettlement } = await import("../worker/src/pi/engine-run-tracker.ts");
+const { claimBlankRetry, reattachActiveTracker, rehydrateTracker, trackSubmissionSettlement } = await import("../worker/src/pi/engine-run-tracker.ts");
 hooks.deregister();
 
 function objectState(t: TestContext) {
@@ -642,4 +642,15 @@ test("legacy runs without a pending marker report a missing Pi record without re
   const record = engine.host.materializeRunRecord("run_repo");
   assert.equal(record.error?.code, "not_found");
   assert.match(record.error!.message, /Pi has no record/);
+});
+
+test("blank retry claim survives tracker eviction before the second request", (t) => {
+  const { a } = makeAgent(t, {} as Env);
+  insertRunRow(a, { id: "blank", status: "running", startedAt: Date.now() });
+  a.ctx.storage.sql.exec("UPDATE runs SET baseline_entry_id = 0 WHERE id = 'blank'");
+  const engine = a.ensurePiEngine() as unknown as Engine;
+  assert.equal(claimBlankRetry(engine, 42), true);
+  engine.activeTracker = null;
+  assert.equal(claimBlankRetry(engine, 42), false);
+  assert.equal(claimBlankRetry(engine, 43), false);
 });

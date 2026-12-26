@@ -21,7 +21,10 @@ import { type ActiveRunTracker, BG } from "./engine-shared.ts";
 import { ensureExtensionsInstalled, getBlockedImagesStore, resolveEnabledTools, warnImagesOmitted } from "./engine-extensions.ts";
 import { hasPiRootConversation, recordEntryMeta } from "./engine-history.ts";
 import { buildBillingUsageEvent } from "./extensions.ts";
-import { getOrRehydrateActiveTracker, accrueTrackerAgentTime, reattachActiveTracker, streamPartial, runSpendUsd, trackBillingWork } from "./engine-run-tracker.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
+import { assertPlatformFunds } from "../starter-credit.ts";
+import { platformCreditReserve } from "../tenant/shared.ts";
+import { claimBlankRetry, getOrRehydrateActiveTracker, accrueTrackerAgentTime, reattachActiveTracker, streamPartial, runSpendUsd, trackBillingWork } from "./engine-run-tracker.ts";
 
 export async function ensureStarted(t: Engine): Promise<void> {
   if (!t.harness.isOpen()) await t.harness.pi();
@@ -258,10 +261,23 @@ export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
       if (!tracker) return null;
       const { maxOutputTokens, maxTurnOutputTokens, streamIdleTimeoutSeconds, maxTurnDurationSeconds } = tracker.runLimits;
       return {
+        toolsRan: tracker.toolCalls.length > 0, blankRetryTask: tracker.blankRetryTask,
         spendLimitUsd: tracker.spendLimitUsd, priorRunSpendUsd: runSpendUsd(tracker),
         maxOutputTokens, priorRunOutputTokens: tracker.usage.outputTokens,
         maxTurnOutputTokens, streamIdleTimeoutSeconds, maxTurnDurationSeconds,
       };
+    },
+    claimBlankRetry: taskId => taskId !== undefined && claimBlankRetry(t, taskId),
+    async checkRetryFunds() {
+      const tracker = getOrRehydrateActiveTracker(t);
+      if (!tracker || tracker.aborted) throw new Error("Run ended during model retry");
+      if (tracker.usage.byok) return;
+      const profile = await getTenantStub(t.host.env, cfg.tenantId).getProfile(cfg.id);
+      const available = assertPlatformFunds(profile, tracker.billingModel, Boolean(platformCreditReserve(t.host.env, cfg.tenantId)));
+      // Confirmed OpenRouter receipts already reduced the fresh profile balance.
+      if (tracker.usage.costUsd >= available) {
+        throw new Error("insufficient_credits: Tenant balance exhausted during model retry");
+      }
     },
     onAbortSettling: (done) => { trackBillingWork(t, done); },
     onPartial: (taskId, message) => streamPartial(t, taskId, message),

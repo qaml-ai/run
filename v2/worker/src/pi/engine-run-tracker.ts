@@ -43,6 +43,7 @@ interface PiRunProgress {
   generationTaskId: number | null;
   generationAttempt: number;
   discardedResponses?: number;
+  blankRetryTask?: number;
   generationTextStart: number;
   attemptTextStart: number;
   partialTextLen: number;
@@ -333,6 +334,7 @@ export function rehydrateTracker(t: Engine, row: ActiveRunRow): ActiveRunTracker
     lastMessageEntryId: progress?.lastMessageEntryId ?? null,
     generationTaskId: progress?.generationTaskId ?? null,
     discardedResponses: progress?.discardedResponses,
+    blankRetryTask: progress?.blankRetryTask,
     generationAttempt: progress?.generationAttempt ?? -1,
     generationTextStart: progress?.generationTextStart ?? 0,
     attemptTextStart: progress?.attemptTextStart ?? 0,
@@ -384,6 +386,17 @@ export async function waitForActiveSettlement(t: Engine): Promise<void> {
   }
 }
 
+// V2-L104. Claim before awaiting billing or sending another request. One per run,
+// including after Pi resumes the same generation in a fresh Durable Object.
+export function claimBlankRetry(t: Engine, taskId: number): boolean {
+  const tracker = getOrRehydrateActiveTracker(t);
+  if (!tracker || tracker.aborted || tracker.settled || tracker.lastEntryId === null ||
+      tracker.baselineEntryId === null || tracker.blankRetryTask !== undefined) return false;
+  tracker.blankRetryTask = taskId;
+  persistTrackerProgress(t, tracker);
+  return true;
+}
+
 export function serializeStreamProgress(tracker: ActiveRunTracker): string | null {
   if (tracker.lastEntryId === null) return null;
   const hasDelegatedRunCosts = Object.keys(tracker.delegatedRunCosts).length > 0;
@@ -397,6 +410,7 @@ export function serializeStreamProgress(tracker: ActiveRunTracker): string | nul
     generationTaskId: tracker.generationTaskId,
     generationAttempt: tracker.generationAttempt,
     discardedResponses: tracker.discardedResponses,
+    blankRetryTask: tracker.blankRetryTask,
     generationTextStart: tracker.generationTextStart,
     attemptTextStart: tracker.attemptTextStart,
     partialTextLen: tracker.partialTextLen,
@@ -810,7 +824,9 @@ function publishLiveProgress(t: Engine, tracker: ActiveRunTracker, events: RunPr
 function appendPartial(t: Engine, tracker: ActiveRunTracker, taskId: number, attempt: number, message: AssistantMessage, events: RunProgressEvent[]) {
   startGenerationAttempt(tracker, taskId, attempt);
   signalThinking(t, tracker, taskId, tracker.generationAttempt, message);
-  appendGenerationText(tracker, extractAssistantText(message), events, false);
+  // A whitespace-only preview can still become a discarded blank attempt.
+  const text = extractAssistantText(message);
+  if (text.trim()) appendGenerationText(tracker, text, events, false);
 }
 
 function processLiveProgress(t: Engine, tracker: ActiveRunTracker, live: LiveState | undefined): void {

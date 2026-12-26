@@ -445,3 +445,20 @@ test("recorded inference disables OpenRouter web plugins without changing ordina
     });
   }
 });
+
+test("Azure blank chimes require clean completed-event metadata", async () => {
+  const input: Message = { ...task, content: "The speaker's display name is Lee. This is an unprompted chime. Their message: hi" };
+  for (const [expected, metadata] of [
+    ["stop", {}],
+    ["stop", { content_filters: [{ blocked: false, content_filter_results: { hate: { filtered: false, severity: "safe" } } }] }],
+    ["error", { content_filters: [{ blocked: true }] }],
+    ["error", { content_filters: [{ content_filter_results: { jailbreak: { detected: true } } }] }],
+    ["error", { output: [{ type: "message", content: [{ type: "refusal" }] }] }],
+  ] as const) {
+    const frames = wire("azure", "stop");
+    Object.assign(frames.at(-1)!.response as object, metadata);
+    const { message } = await replay("azure", frames, [input]);
+    assert.equal(message.stopReason, expected, JSON.stringify([metadata, message.rawStopReason, message.errorMessage]));
+    assert.equal(message.usage.output, 80);
+  }
+});

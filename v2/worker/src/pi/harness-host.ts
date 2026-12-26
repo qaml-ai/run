@@ -17,6 +17,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { nextBoundary, type AlarmJobs } from "../lib/alarm-jobs.ts";
+import { CHIME_SILENCE } from "./empty-stop.ts";
 import { ToolAnswerScan, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit } from "./length-guard.ts";
 
 const BG = BACKGROUND_CONTEXT;
@@ -577,7 +578,7 @@ export class PiHarnessHost {
         }
         cursor = entries.next;
       } while (cursor);
-      prior = scan.answer;
+      prior = scan.answer ?? (answer.diagnostics?.some(d => d.type === CHIME_SILENCE) ? "" : undefined);
     }
     const detail = invalidTurn(answer, prior);
     if (detail) return { operationId, status: "unanswered", reason: "model_error", detail };

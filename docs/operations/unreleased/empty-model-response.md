@@ -1,0 +1,1 @@
+A clean blank reply to an unprompted camel-bots chime now completes silently. For other unanswered requests, camelRun retries a clean blank stop once on the same model. After tools run, the retry can only return text. Both attempts count toward usage.
