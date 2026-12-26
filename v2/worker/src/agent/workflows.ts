@@ -3373,20 +3373,21 @@ function launchWorkflowAttempt(
             },
           };
 
-          const registeredExt =
-            engine.getWorkflowToolExtension(name) ??
-            (liveCfg.mcpServers?.some((s) => name.startsWith(`${s.name}__`)) ? "camelrun-mcp" : undefined);
-          const customSpec = liveCfg.tools?.find((ct) => ct.name === name);
-          const ceilingMs = slowCallCeilingMs({
-            toolName: name,
-            extensionName: registeredExt,
-            customTool: customSpec,
-            args,
-          });
-          const ownerIdempotent = !effectiveMutating && isOwnerIdempotentTool(name, liveCfg);
-
           let toolReturned = false;
           try {
+            const policy = await engine.workflowToolPolicy(name, insideActiveRun, ctrl.signal);
+            // A stop during cold MCP discovery predates the slow call's abort listener.
+            ctrl.signal.throwIfAborted();
+            signal?.throwIfAborted();
+            const ceilingMs = slowCallCeilingMs({
+              toolName: name,
+              extensionName: policy.extensionName ??
+                (liveCfg.mcpServers?.some(s => name.startsWith(`${s.name}__`)) ? "camelrun-mcp" : undefined),
+              mcpTimeoutMs: policy.mcpTimeoutMs,
+              customTool: liveCfg.tools?.find(ct => ct.name === name),
+              args,
+            });
+            const ownerIdempotent = !effectiveMutating && isOwnerIdempotentTool(name, liveCfg);
             if (ceilingMs !== null && (!currentResume || currentResume.source === "approval")) {
               const slowRes = await runClassBSlowCall({
                 toolName: name,

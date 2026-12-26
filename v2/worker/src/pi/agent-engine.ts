@@ -17,6 +17,7 @@ import type { LegacyCompactionRow, MappedHistoryResult } from "./migrate.ts";
 import { buildPiModels, getModelContextWindow, PI_COMPACT_RESERVE_TOKENS, compactReserveTokens } from "./models.ts";
 import { parsePiModelRef } from "../model-ids.ts";
 import { approvalListMatches } from "../lib/approval.ts";
+import { LongMcpCalls } from "../lib/codemode-park-policy.ts";
 import { type ActiveRunTracker, BG, FORK_PAGE_BYTES, FORK_PAGE_ENTRIES, type ForkEntryMeta, type ForkPage, type ForkPlan, type PiAgentHost } from "./engine-shared.ts";
 import type { Engine } from "./engine-context.ts";
 import { hasObsCapture, ObsCaptureCoordinator } from "../observability/call-capture.ts";
@@ -39,6 +40,7 @@ function engine(self: PiAgentEngine): Engine {
 
 export class PiAgentEngine {
   readonly harness: PiHarnessHost;
+  readonly longMcpCalls = new LongMcpCalls();
 
   private readonly host: PiAgentHost;
   private readonly registry: Registry = createRegistry();
@@ -328,10 +330,16 @@ export class PiAgentEngine {
   executeBashStep(command: string, opts?: Record<string, unknown>, abortSignal?: AbortSignal): ReturnType<typeof steps.executeBashStep> { return steps.executeBashStep(engine(this), command, opts, abortSignal); }
   executeSetupCommand(command: string, timeoutSeconds: number): ReturnType<typeof steps.executeSetupCommand> { return steps.executeSetupCommand(engine(this), command, timeoutSeconds); }
   executeCommitStep(message: string): Promise<{ ref: string; commit: string }> { return steps.executeCommitStep(engine(this), message); }
-  getWorkflowToolExtension(toolName: string): string | undefined {
-    const cfg = this.standaloneTool.run(true, () => this.host.readConfigOrNull());
-    if (!cfg) return undefined;
-    return extensions.resolveEnabledTools(engine(this), cfg).find((e) => e.tool.name === toolName)?.extension.name;
+  async workflowToolPolicy(toolName: string, insideActiveRun: boolean, signal?: AbortSignal) {
+    return this.standaloneTool.run(!insideActiveRun, async () => {
+      const cfg = this.host.getConfig();
+      // A cold workflow needs signed tool declarations before arming its durable timer.
+      if (cfg.mcpServers?.some(s => s.auth?.type === "runtime" && toolName.startsWith(`${s.name}__`))) {
+        await extensions.ensureMcpExtensionReady(engine(this), cfg, signal);
+      }
+      const entry = extensions.resolveEnabledTools(engine(this), cfg).find(e => e.tool.name === toolName);
+      return { extensionName: entry?.extension.name, mcpTimeoutMs: this.mcpToolMeta.get(toolName)?.callTimeoutMs };
+    });
   }
   executeRegisteredTool(toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false, signal?: AbortSignal, workflowInteractive?: steps.WorkflowToolInteractiveOptions): Promise<unknown> {
     return this.standaloneTool.run(!insideActiveRun, () =>

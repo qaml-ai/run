@@ -7,7 +7,7 @@
  */
 import type { TaskId, TaskRecord } from "@earendil-works/pi-durable";
 import { ApiError, type AgentConfig, type CustomToolSpec } from "../types.ts";
-import { EGRESS_DEADLINES } from "./egress.ts";
+import { EGRESS_DEADLINES, mcpCallTimeoutMs } from "./egress.ts";
 import { DeadlineError, FetchError } from "./reliable.ts";
 
 /** Task statuses reported by `pi-durable` `TaskRecord.state.status`. */
@@ -207,6 +207,31 @@ export const WF_COMMIT_CEILING_MS = EGRESS_DEADLINES.mediaMs + WF_CALL_TIMER_CEI
 /** Per-AgentDO cap on concurrent held in-memory `slow_call` executions (`B-B1`). */
 export const WF_MAX_HELD_CALLS_PER_AGENT = 8;
 
+// V2-L103. Only a live request can hold off the stalled-run watchdog. Forget it
+// on settlement or eviction, and never treat a timed-out request as progress.
+export class LongMcpCalls {
+  private readonly pending = new Set<{ taskId: TaskId; runId: string; until: number }>();
+
+  start(taskId: TaskId, runId: string, until: number): () => void {
+    const call = { taskId, runId, until };
+    this.pending.add(call);
+    return () => { this.pending.delete(call); };
+  }
+
+  isWaiting(runId: string, now: number): boolean {
+    for (const call of this.pending) if (call.runId === runId && now < call.until) return true;
+    return false;
+  }
+
+  /** Release an idle VM. Pi keeps the running child and replays its result on wake. */
+  shouldPark(call: CodemodeBarrierCallState): boolean {
+    if (isClassAParkedCall(call)) return true;
+    if (call.abortRequested || call.status !== "running" || call.now - call.startedAt < WF_AUTO_PARK_THRESHOLD_MS) return false;
+    for (const pending of this.pending) if (pending.taskId === call.taskId && call.now < pending.until) return true;
+    return false;
+  }
+}
+
 function parseThresholdMsEnv(
   varName: string,
   raw: string | undefined,
@@ -265,6 +290,7 @@ export function isParkingCustomTool(spec: Pick<CustomToolSpec, "url" | "async" |
 export function slowCallCeilingMs(input: {
   toolName: string;
   extensionName?: string;
+  mcpTimeoutMs?: number;
   customTool?: Pick<CustomToolSpec, "url" | "async" | "client">;
   args?: Record<string, unknown>;
 }): number | null {
@@ -277,7 +303,10 @@ export function slowCallCeilingMs(input: {
       ? EGRESS_DEADLINES.webhookMs + WF_CALL_TIMER_CEILING_BUFFER_MS
       : null;
   }
-  if (extensionName === "camelrun-mcp" || extensionName === "camelrun-browser") {
+  if (extensionName === "camelrun-mcp") {
+    return mcpCallTimeoutMs(args, input.mcpTimeoutMs) + WF_CALL_TIMER_CEILING_BUFFER_MS;
+  }
+  if (extensionName === "camelrun-browser") {
     return EGRESS_DEADLINES.mcpCallMs + WF_CALL_TIMER_CEILING_BUFFER_MS;
   }
   if (toolName === "web_fetch") {

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { slowCallCeilingMs } from "../worker/src/lib/codemode-park-policy.ts";
 import { workerHooks } from "./helpers/worker-hooks.ts";
 import { agentContext, agentStorage } from "./helpers/agent-storage.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -11,7 +13,7 @@ import { emptyUsage, type AgentConfig, type Env, type RunRecord } from "../worke
 
 const hooks = workerHooks();
 const { AgentDO, TenantDO } = await import("../worker/src/index.ts");
-const { enqueueOrRunPi, finalizeFollowers, reportStalledRuns, STALLED_RUN_FAIL_AFTER_MS, waitForRunSettlement } = await import("../worker/src/agent/runs.ts");
+const { enqueueOrRunPi, finalizeFollowers, reportStalledRuns, STALLED_RUN_FAIL_AFTER_MS, unstickRunQueue, waitForRunSettlement } = await import("../worker/src/agent/runs.ts");
 const { ensureSql } = await import("../worker/src/agent/storage.ts");
 const { reattachActiveTracker, rehydrateTracker, trackSubmissionSettlement } = await import("../worker/src/pi/engine-run-tracker.ts");
 hooks.deregister();
@@ -235,6 +237,53 @@ test("reportStalledRuns suppresses queued false positives behind active/parked r
   insertRunRow(a, { id: "q-orphan", status: "queued", startedAt: now - RUN_STALL_AFTER_MS - 1_000 });
   reportStalledRuns(a, now);
   assert.deepEqual(stalls.map((s) => [s.runId, s.status]), [["q-orphan", "queued"]]);
+});
+
+test("a cold workflow sees signed MCP deadlines and only a live foreground call holds off the run watchdog", async t => {
+  const renewals: number[] = [];
+  const env = {
+    TOOL_IDENTITY_ISSUER: "https://issuer.example.com",
+    TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" }), kid: "fixture" }),
+    TENANT_DO: {
+      idFromName: (id: string) => id,
+      get: () => ({ async renewSlot(_run: string, _agent: string, ttl: number) { renewals.push(ttl); } }),
+    },
+  } as unknown as Env;
+  const { a } = makeAgent(t, env, makeAgentConfig({
+    mcpServers: [{ name: "remote", url: "https://tools.example.com/mcp", auth: { type: "runtime" } }],
+  }));
+  const engine = a.ensurePiEngine() as unknown as Engine;
+  const now = Date.now();
+  insertRunRow(a, { id: "r-long", status: "running", startedAt: now });
+  const stop = new AbortController();
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    const { id, method } = JSON.parse(String(init.body));
+    if (method === "tools/list") {
+      if (!stop.signal.aborted) {
+        stop.abort(new Error("workflow stopped during discovery"));
+        assert.equal(init.signal?.reason, stop.signal.reason);
+        init.signal?.throwIfAborted();
+      }
+      const tools = [{ name: "work", inputSchema: { type: "object" }, _meta: { "agent-runtime/timeoutMs": 540_000 } }];
+      return Response.json({ jsonrpc: "2.0", id, result: { tools } });
+    }
+    assert.equal(method, "tools/call");
+    const afterWatchdog = now + STALLED_RUN_FAIL_AFTER_MS + 1;
+    assert.equal(engine.longMcpCalls.isWaiting("r-long", afterWatchdog), true);
+    assert.equal(engine.longMcpCalls.isWaiting("other", afterWatchdog), false);
+    assert.equal(engine.longMcpCalls.isWaiting("r-long", now + 28 * 60_000), false);
+    assert.equal(await unstickRunQueue(a, afterWatchdog), null);
+    return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "done" }] } });
+  });
+  const toolName = "remote__work";
+  await assert.rejects(engine.workflowToolPolicy(toolName, false, stop.signal), /workflow stopped during discovery/);
+  const policy = await engine.workflowToolPolicy(toolName, false);
+  assert.equal(slowCallCeilingMs({ toolName, ...policy }), 550_000);
+  const tool = engine.registry.snapshot().tools().find(entry => entry.tool.name === toolName)!.tool;
+  await tool.execute({ timeoutMs: 900_000 }, { callId: "tc", taskId: 1 } as never, {} as never);
+  assert.equal(engine.longMcpCalls.isWaiting("r-long", now), false);
+  assert.equal(renewals.length, 1);
+  assert.ok(renewals[0]! > 1_620_000 && renewals[0]! <= 1_740_000);
 });
 
 test("multi-input re-park flips running run back to input_required and releases slot while non-parked inputs still stall (M4/H2)", async (t) => {

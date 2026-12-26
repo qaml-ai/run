@@ -17,7 +17,7 @@ import {
   MCP_TASKS_EXTENSION_ID,
   type McpToolTaskSupport,
 } from "./codemode-park-policy.ts";
-import { boundResponseBody, EGRESS_DEADLINES, withDeadline } from "./egress.ts";
+import { boundResponseBody, EGRESS_DEADLINES, mcpCallTimeoutMs, withDeadline } from "./egress.ts";
 import { credentialAllowsHost, unsubstitutableReason } from "./egress-secrets.ts";
 import { assertUrlHostAllowed } from "./network-policy.ts";
 import { apiError } from "./error-codes.ts";
@@ -192,6 +192,7 @@ export interface McpTaskPayload {
 
 export interface DiscoveredMcpToolMeta {
   qualifiedName: string;
+  callTimeoutMs?: number;
   remoteName: string;
   server: McpServerSpec;
   serverSupportsTasks: boolean;
@@ -260,10 +261,12 @@ export function createSafeMcpFetch(
       headers.set("Authorization", `Bearer ${token}`);
       init = { ...init, headers };
     }
+    // Streamable HTTP supplies its own signal even when connect() cannot take the caller's.
+    const caller = signal && init?.signal ? AbortSignal.any([signal, init.signal]) : init?.signal ?? signal;
     const res = await fetchMcpWithRedirects(
       base,
       input,
-      { ...init, signal: withDeadline(ms, init?.signal ?? signal) },
+      { ...init, signal: withDeadline(ms, caller) },
       {
         env,
         server,
@@ -315,6 +318,7 @@ function parseJsonRpcFromResponseBody(serverName: string, contentType: string, r
 export interface McpJsonRpcPostOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  declaredTimeoutMs?: number;
   sessionId?: string;
   protocolVersion?: string;
   extraHeaders?: Record<string, string>;
@@ -405,7 +409,9 @@ export async function mcpJsonRpcPost(
   }
 
   const timeoutMs =
-    opts.timeoutMs ?? (method === "tools/call" ? EGRESS_DEADLINES.mcpCallMs : EGRESS_DEADLINES.mcpDiscoveryMs);
+    opts.timeoutMs ?? (method === "tools/call"
+      ? mcpCallTimeoutMs(params?.arguments, opts.declaredTimeoutMs)
+      : EGRESS_DEADLINES.mcpDiscoveryMs);
   const safeFetch = createSafeMcpFetch(
     identity.env,
     timeoutMs,
@@ -987,7 +993,7 @@ export async function invokeMcpToolTaskAugmented(
       identity,
       {
         signal,
-        timeoutMs: EGRESS_DEADLINES.mcpCallMs,
+        declaredTimeoutMs: meta.callTimeoutMs,
         sessionId,
         protocolVersion,
         extraHeaders: { "Mcp-Method": "tools/call" },

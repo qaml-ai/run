@@ -1407,6 +1407,7 @@ function readPiProgressAtSql(t: Agent): number {
 
 /** When a run last made progress: its newest event, activity this isolate saw, or (running, quiet) pi's newest write. */
 function runLastProgressAt(t: Agent, run: { id: string; status: string; started_at: number }, now: number, readPiProgressAt: () => number): number {
+  if (run.status === "running" && t.piEngine?.longMcpCalls.isWaiting(run.id, now)) return now;
   const lastEvent = t.ctx.storage.sql
     .exec<{ created_at: number }>(
       "SELECT created_at FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
@@ -1479,7 +1480,7 @@ export function reportStalledRuns(t: Agent, now: number): void {
 /**
  * A running run with no progress for this long is failed (`run_stalled`). Above every bounded wait a healthy run has
  * without an event, an entry or a task update: a command's lease (19.5 min), a codemode script (15 min). Parked waits
- * (delegation, webhooks, client tools) and questions are never counted as stalled.
+ * (delegation, webhooks, client tools), questions and live MCP requests within their extended deadline are excluded.
  */
 export const STALLED_RUN_FAIL_AFTER_MS = 25 * 60_000;
 

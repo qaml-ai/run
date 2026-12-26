@@ -23,6 +23,7 @@ import { platformSearchCredentials, WebSearchError, type SearchCredentialResolve
 import type { BillingUsageEvent } from "./extensions.ts";
 import { assertPlatformModelPriced, byokUsageCost, calculateVmCostUsd, assertModelCostResolved, mergeCostSource, resolveTenantByokProvider } from "./models.ts";
 import { type ActiveRunTracker, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
+import { SLOT_RENEW_INTERVAL_MS } from "../lib/limits.ts";
 import { updateRepoCommit } from "./engine-extensions.ts";
 import { pinLegacyModel } from "./engine-models.ts";
 import { getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
@@ -30,7 +31,7 @@ import { getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork }
 // Mirrors camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S (PROXY_MAX 20 min - 30 s grace): a command can never run longer, so a lease never needs more.
 export const MAX_COMMAND_LEASE_TIMEOUT_S = 1170;
 
-export const SLOT_RENEW_INTERVAL_MS = 120_000;
+export { SLOT_RENEW_INTERVAL_MS };
 
 export function recordFilesChanged(t: Engine, files: string[]): void {
   const tracker = getOrRehydrateActiveTracker(t);

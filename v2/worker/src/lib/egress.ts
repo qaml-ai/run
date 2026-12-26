@@ -1,4 +1,5 @@
 import { readStreamBounded, StreamTooLargeError } from "./reliable.ts";
+import { MAX_SLOT_RENEW_TTL_MS, SLOT_RENEW_INTERVAL_MS } from "./limits.ts";
 
 /**
  * Deadlines for the Worker's outbound calls. Every provider, media, MCP and webhook fetch carries
@@ -15,7 +16,7 @@ export const EGRESS_DEADLINES = Object.freeze({
   imageDownloadBytes: 32 * 1024 * 1024,
   /** MCP server discovery (initialize + tools/list). */
   mcpDiscoveryMs: 15_000,
-  /** One MCP tools/call; long enough for a slow remote tool, short of a run's tool hard timeout. */
+  /** Default for one MCP tools/call without a longer command or tool deadline. */
   mcpCallMs: 5 * 60_000,
   /** One webhook or channel-reply delivery, on every path (AgentDO outbox, queue consumer, inline). */
   webhookMs: 10_000,
@@ -30,6 +31,27 @@ export const EGRESS_DEADLINES = Object.freeze({
   /** One /v2/decisions request's model work. */
   decisionsMs: 2 * 60_000,
 });
+
+// V2-L103. The argument times the command alone. Allow 10 min for project I/O, 1 min
+// for validation, 15 s for server grace and 45 s for setup and delivery.
+const MCP_CALL_OVERHEAD_MS = 12 * 60_000;
+const MCP_MAX_CALL_MS = MAX_SLOT_RENEW_TTL_MS - SLOT_RENEW_INTERVAL_MS;
+const MCP_MAX_COMMAND_MS = MCP_MAX_CALL_MS - MCP_CALL_OVERHEAD_MS;
+
+/** A signed tool's declaration covers the whole call. Neither opt-in shortens the default. */
+export function mcpCallTimeoutMs(args: unknown, declaredMs?: number): number {
+  const requested = args && typeof args === "object" && "timeoutMs" in args ? args.timeoutMs : undefined;
+  const commandMs = typeof requested === "number" && Number.isFinite(requested) ? Math.ceil(requested) : 0;
+  const toolMs = declaredMs !== undefined && Number.isFinite(declaredMs) ? Math.ceil(declaredMs) : 0;
+  if (commandMs > MCP_MAX_COMMAND_MS) {
+    throw new RangeError(`MCP timeoutMs exceeds ${MCP_MAX_COMMAND_MS} ms. The command and I/O must fit in one concurrency lease.`);
+  }
+  if (toolMs > MCP_MAX_CALL_MS) {
+    throw new RangeError(`MCP agent-runtime/timeoutMs exceeds the ${MCP_MAX_CALL_MS} ms call budget for one concurrency lease.`);
+  }
+  const baseMs = EGRESS_DEADLINES.mcpCallMs;
+  return Math.max(toolMs, commandMs > baseMs ? commandMs + MCP_CALL_OVERHEAD_MS : baseMs);
+}
 
 /** A signal that aborts after `ms`, or when `signal` aborts, whichever is first. */
 export function withDeadline(ms: number, signal?: AbortSignal | null): AbortSignal {
