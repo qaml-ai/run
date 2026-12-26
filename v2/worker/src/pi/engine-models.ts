@@ -256,6 +256,7 @@ export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
     agentId: cfg.id,
     definitionSlug: cfg.definition ?? "",
     getRunId: () => t.activeTracker?.runId,
+    getActiveRunId: () => t.host.getActiveRunId(),
     getRunStreamLimits: () => {
       const tracker = getOrRehydrateActiveTracker(t);
       if (!tracker) return null;
@@ -267,7 +268,7 @@ export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
         maxTurnOutputTokens, streamIdleTimeoutSeconds, maxTurnDurationSeconds,
       };
     },
-    claimBlankRetry: taskId => taskId !== undefined && claimBlankRetry(t, taskId),
+    claimBlankRetry: (taskId, denied) => taskId !== undefined && claimBlankRetry(t, taskId, denied),
     async checkRetryFunds() {
       const tracker = getOrRehydrateActiveTracker(t);
       if (!tracker || tracker.aborted) throw new Error("Run ended during model retry");

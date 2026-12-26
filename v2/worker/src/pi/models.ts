@@ -110,6 +110,7 @@ import { generationTasks, hasModelOutput, takeGeneration } from "./run-speed.ts"
 import { createMockProvider } from "./mock-provider.ts";
 import { responsesCodeTools, restoreBashTimeout } from "./responses-code-tools.ts";
 import { answerRoom } from "./output-headroom.ts";
+import { blankDecision, type ClaimDenial } from "./blank-stop-analytics.ts";
 import { BlankStopEvidence } from "./empty-stop.ts";
 import { EMPTY_STOP_ERROR, answerAfterTools, continuationReasoning, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit, withoutContinuedLengthStops } from "./length-guard.ts";
 import { classifyStreamGuardError, guardMessage, maxTurnOutputTokens, MODEL_STREAM_STALLED_PREFIX, repeatedBashCommand, RunawayOutputGuard, type RunawayTrip } from "./runaway-guard.ts";
@@ -1032,7 +1033,8 @@ export interface RunStreamLimitsSnapshot {
 type StreamRetry = { attempt: number; channel: RunawayTrip["channel"]; reason: string };
 
 interface StreamHooks {
-  claimBlankRetry?: (taskId?: number) => boolean;
+  getActiveRunId?: () => string | null;
+  claimBlankRetry?: (taskId?: number, denied?: (reason: ClaimDenial) => void) => boolean;
   checkRetryFunds?: () => Promise<void>;
   onPartial?: (taskId: number, message: AssistantMessage | null) => void;
   onRunawayRetry?: (retry: StreamRetry) => void;
@@ -1534,6 +1536,12 @@ export function wrapStreamsWithOverrides(
         abortSettlement = Promise.withResolvers<void>();
         imageStorage.onAbortSettling(abortSettlement.promise);
       };
+      let pendingBlank: ReturnType<typeof blankDecision> | undefined;
+      let skip = "claim_failed";
+      const finishBlank = (outcome: string) => {
+        pendingBlank?.(outcome);
+        pendingBlank = undefined;
+      };
       let callAttempt = 0;
       try {
         if (callerSignal?.aborted) registerAbort();
@@ -1617,6 +1625,7 @@ export function wrapStreamsWithOverrides(
             const inner = mode === "stream"
               ? streams.stream(adapted.model, adapted.context, adapted.options as ApiStreamOptions<Api>)
               : streams.streamSimple(adapted.model, adapted.context, adapted.options as SimpleStreamOptions);
+            if (pendingBlank) finishBlank("claimed_and_resent");
             // A provider may leave its iterator pending even after aborting the transport.
             const iterator = inner[Symbol.asyncIterator]();
             for (;;) {
@@ -1724,12 +1733,27 @@ export function wrapStreamsWithOverrides(
             }
             if (!failure && finalMsg) {
               // V2-L104. Both tool-answer recovery and retry require a verified natural stop.
-              const cleanBlank = isBlankStop(finalMsg) && !chatRefusal && evidence.clean(finalMsg) && !turnAbort.signal.aborted;
+              const blank = isBlankStop(finalMsg);
+              const veto = blank && (chatRefusal ? "chat_refusal" : evidence.veto(finalMsg) ??
+                (turnAbort.signal.aborted ? "turn_aborted" : undefined));
+              const cleanBlank = blank && !veto;
               const prior = cleanBlank ? answerAfterTools(context.messages) : undefined;
               let detail = chatRefusal ? "Provider content_filter: the model refused the request." : invalidTurn(finalMsg, prior);
               retryBlank = cleanBlank && detail === EMPTY_STOP_ERROR && !blankRetried;
               if (!detail && textOnly && finalMsg.content.some(part => part.type === "toolCall")) {
                 detail = EMPTY_STOP_ERROR;
+              }
+              if (blank || detail === EMPTY_STOP_ERROR) {
+                let available = prior !== undefined;
+                // Observe availability even when policy forbids using the prior answer.
+                if (veto) {
+                  try { available = answerAfterTools(context.messages) !== undefined; } catch {}
+                }
+                pendingBlank = blankDecision(imageStorage, `${model.provider}/${model.id}`, finalMsg, available, {
+                  evidence, attempt: callAttempt, retry: blankRetried || (taskId !== undefined && limits?.blankRetryTask === taskId),
+                });
+                if (!retryBlank) finishBlank(prior !== undefined ? "recovered_prior_answer"
+                  : "skipped:" + (veto || (blank ? "second_blank" : "text_only_tool_call")));
               }
               if (detail) {
                 // Fail before pi commits the answer or a successful retry quarantines images. Keep usage.
@@ -1740,6 +1764,7 @@ export function wrapStreamsWithOverrides(
               }
             }
           } catch (err) {
+            if (pendingBlank && skip === "dispatch_failed") finishBlank(callerSignal?.aborted ? "skipped:caller_aborted" : "skipped:dispatch_failed");
             failure = errorEvent(err);
           } finally {
             clearTimeout(partialTimer);
@@ -1749,6 +1774,7 @@ export function wrapStreamsWithOverrides(
           }
 
           const stall = timers.trip;
+          if (retryBlank && stall) finishBlank("skipped:stall");
           if (stall && !callerSignal?.aborted) {
             failure ??= errorEvent(new Error(stall.message));
             failure.reason = "error";
@@ -1785,30 +1811,50 @@ export function wrapStreamsWithOverrides(
               if (taskId !== undefined) imageStorage.onPartial?.(taskId, null);
               // V2-L40, V2-L104. Two fresh samples for repetition, one for a clean blank.
               // Only a run with a meter may discard a billable response.
+              const claim = () => {
+                if (!imageStorage.claimBlankRetry) { skip = "no_claim"; return false; }
+                skip = "claim_failed";
+                const claimed = imageStorage.claimBlankRetry(taskId, reason => { skip = reason; });
+                if (!claimed && skip === "claim_failed") skip = "claim_denied";
+                return claimed;
+              };
               if (limits && (taskId !== undefined || !imageStorage.onPartial) && imageStorage.onAbortedUsage &&
-                  !callerSignal?.aborted && (repetition ? repetitionRetries < 2 : imageStorage.claimBlankRetry?.(taskId))) {
+                  !callerSignal?.aborted && (repetition ? repetitionRetries < 2 : claim())) {
+                skip = "discard_failed";
                 withCarried(failure.error);
                 await imageStorage.onAbortedUsage(failure.error, true);
                 callerSignal?.throwIfAborted();
+                skip = "funds_check_failed";
                 if (!repetition) await imageStorage.checkRetryFunds?.();
                 callerSignal?.throwIfAborted();
+                skip = "run_ended";
                 const now = imageStorage.getRunStreamLimits?.();
                 if (!now) throw new Error("Run ended during model retry");
+                skip = "balance_exhausted";
                 if (now.balanceExhausted) throw new Error("insufficient_credits: Tenant balance exhausted during stateless run");
+                skip = "spend_limit";
                 if (now.spendLimitUsd !== null && now.priorRunSpendUsd >= now.spendLimitUsd) {
                   throw new Error(guardMessage(`spend_limit_exceeded: Run spend limit exceeded ($${now.priorRunSpendUsd} >= $${now.spendLimitUsd})`));
                 }
+                skip = "output_limit";
                 if (now.maxOutputTokens !== null && now.priorRunOutputTokens >= now.maxOutputTokens) {
                   throw new Error(guardMessage(`output_limit_exceeded: Run output limit reached (${now.priorRunOutputTokens} >= ${now.maxOutputTokens} tokens)`));
                 }
                 if (repetition) {
                   repetitionRetries++;
                   imageStorage.onRunawayRetry?.({ attempt: repetitionRetries + 1, channel: repetition.channel, reason: repetition.message });
-                } else blankRetried = true;
+                } else {
+                  blankRetried = true;
+                  skip = "dispatch_failed";
+                }
                 held.length = 0;
                 attemptIncluded.length = 0;
                 emittedOutput = false;
                 continue;
+              }
+              if (pendingBlank) {
+                finishBlank("skipped:" + (!limits ? "no_limits" : taskId === undefined && imageStorage.onPartial ? "no_bound_task"
+                  : !imageStorage.onAbortedUsage ? "no_meter" : callerSignal?.aborted ? "caller_aborted" : skip));
               }
             }
             const guarded = classifyStreamGuardError(failure.error.errorMessage);
@@ -1955,6 +2001,7 @@ export function wrapStreamsWithOverrides(
         out.push(failure);
         out.end(failure.error);
       } finally {
+        if (pendingBlank) finishBlank("skipped:" + (callerSignal?.aborted ? "caller_aborted" : skip));
         callerSignal?.removeEventListener("abort", registerAbort);
         abortSettlement?.resolve();
       }
@@ -2045,6 +2092,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     agentId: options.agentId,
     definitionSlug: options.definitionSlug,
     getRunId: options.getRunId,
+    getActiveRunId: options.getActiveRunId,
     getRunStreamLimits: options.getRunStreamLimits,
     onAbortSettling: options.onAbortSettling,
     onAbortedUsage: options.onAbortedUsage,
