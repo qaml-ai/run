@@ -36,21 +36,17 @@ export const EGRESS_DEADLINES = Object.freeze({
 // for validation, 15 s for server grace and 45 s for setup and delivery.
 const MCP_CALL_OVERHEAD_MS = 12 * 60_000;
 const MCP_MAX_CALL_MS = MAX_SLOT_RENEW_TTL_MS - SLOT_RENEW_INTERVAL_MS;
-const MCP_MAX_COMMAND_MS = MCP_MAX_CALL_MS - MCP_CALL_OVERHEAD_MS;
 
-/** A signed tool's declaration covers the whole call. Neither opt-in shortens the default. */
+/** A signed tool's declaration covers the whole call. Only the transport is capped, since the tool owns its arguments. */
 export function mcpCallTimeoutMs(args: unknown, declaredMs?: number): number {
-  const requested = args && typeof args === "object" && "timeoutMs" in args ? args.timeoutMs : undefined;
-  const commandMs = typeof requested === "number" && Number.isFinite(requested) ? Math.ceil(requested) : 0;
-  const toolMs = declaredMs !== undefined && Number.isFinite(declaredMs) ? Math.ceil(declaredMs) : 0;
-  if (commandMs > MCP_MAX_COMMAND_MS) {
-    throw new RangeError(`MCP timeoutMs exceeds ${MCP_MAX_COMMAND_MS} ms. The command and I/O must fit in one concurrency lease.`);
-  }
-  if (toolMs > MCP_MAX_CALL_MS) {
-    throw new RangeError(`MCP agent-runtime/timeoutMs exceeds the ${MCP_MAX_CALL_MS} ms call budget for one concurrency lease.`);
-  }
   const baseMs = EGRESS_DEADLINES.mcpCallMs;
-  return Math.max(toolMs, commandMs > baseMs ? commandMs + MCP_CALL_OVERHEAD_MS : baseMs);
+  const requested = args && typeof args === "object" && Object.hasOwn(args, "timeoutMs")
+    ? (args as Record<string, unknown>).timeoutMs : undefined;
+  const commandMs = typeof requested === "number" && Number.isFinite(requested) && requested > baseMs
+    ? Math.ceil(requested) + MCP_CALL_OVERHEAD_MS : baseMs;
+  const toolMs = declaredMs !== undefined && Number.isFinite(declaredMs) && declaredMs > baseMs
+    ? Math.ceil(declaredMs) : baseMs;
+  return Math.min(MCP_MAX_CALL_MS, Math.max(commandMs, toolMs));
 }
 
 /** A signal that aborts after `ms`, or when `signal` aborts, whichever is first. */

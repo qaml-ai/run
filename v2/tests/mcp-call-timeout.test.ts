@@ -56,21 +56,34 @@ test("signed tools/call leaves time for project I/O, preserves arguments and ret
   }
 });
 
-test("no long opt-in keeps 300s and impossible timeouts fail before dispatch", async (t) => {
+test("only a finite numeric timeoutMs above 300s extends the default", async (t) => {
   const { calls, identity } = fixture(t);
   const [tool] = await discoverMcpTools(env, agent, undefined, identity);
-  for (const timeoutMs of [undefined, null, 0, -1, 300_000, "900000", NaN, Infinity]) {
+  for (const timeoutMs of [undefined, null, 0, -1, 299_999, 300_000, "900000", NaN, Infinity]) {
     await invokeMcpTool(tool!, { timeoutMs }, identity);
     assert.equal(calls.at(-1)?.ms, 300_000);
   }
-  await invokeMcpTool(tool!, { timeoutMs: 960_000 }, identity);
-  assert.equal(calls.at(-1)?.ms, 1_680_000);
-  const before = calls.length;
-  for (const timeoutMs of [960_001, 1_500_001]) {
-    await assert.rejects(invokeMcpTool(tool!, { timeoutMs }, identity), /timeoutMs.*960000/);
+  for (const callTimeoutMs of [-1, 0, 300_000, NaN, Infinity]) {
+    await invokeMcpTool({ ...tool!, callTimeoutMs }, {}, identity);
+    assert.equal(calls.at(-1)?.ms, 300_000);
   }
-  await assert.rejects(invokeMcpTool({ ...tool!, callTimeoutMs: 1_680_001 }, {}, identity), /agent-runtime\/timeoutMs.*1680000/);
-  assert.equal(calls.length, before);
+  await invokeMcpTool(tool!, Object.create({ timeoutMs: 900_000 }), identity);
+  assert.deepEqual(calls.at(-1), { ms: 300_000, args: {} });
+  await invokeMcpTool({ ...tool!, callTimeoutMs: Infinity }, { timeoutMs: 300_001 }, identity);
+  assert.equal(calls.at(-1)?.ms, 1_020_001);
+});
+
+test("oversized arguments and declarations clamp the transport and still dispatch unchanged", async (t) => {
+  const { calls, identity } = fixture(t);
+  const [tool] = await discoverMcpTools(env, agent, undefined, identity);
+  const timeouts = [960_000, 960_001, 1_500_001, Number.MAX_VALUE];
+  for (const timeoutMs of timeouts) {
+    await invokeMcpTool(tool!, { timeoutMs }, identity);
+    assert.deepEqual(calls.at(-1), { ms: 1_680_000, args: { timeoutMs } });
+  }
+  await invokeMcpTool({ ...tool!, callTimeoutMs: 1_680_001 }, {}, identity);
+  assert.deepEqual(calls.at(-1), { ms: 1_680_000, args: {} });
+  assert.equal(calls.length, timeouts.length + 1);
 });
 
 test("unsigned stateless fallback honors caller timeouts and ignores server timeout hints", async (t) => {
@@ -98,7 +111,8 @@ test("signed tool metadata supplies a total deadline for fixed-duration tools, i
   const fixed = meta.find(tool => tool.remoteName === "fixed")!;
   await invokeMcpToolTaskAugmented(fixed, {}, identity);
   await invokeMcpToolTaskAugmented(fixed, { timeoutMs: 900_000 }, identity);
-  assert.deepEqual(calls.map(c => c.ms), [540_000, 540_000, 1_620_000]);
+  await invokeMcpToolTaskAugmented(fixed, { timeoutMs: 960_001 }, identity);
+  assert.deepEqual(calls.map(c => c.ms), [540_000, 540_000, 1_620_000, 1_680_000]);
 });
 
 test("Streamable HTTP extends the client and fetch deadlines only for the opted-in call", async (t) => {
@@ -110,17 +124,26 @@ test("Streamable HTTP extends the client and fetch deadlines only for the opted-
     return call.apply(this, args);
   });
   const unsigned = { ...agent, mcpServers: [{ name: server.name, url: server.url }] };
-  const ext = await createCamelRunMcpExtension({ ...identity, agent: unsigned });
+  const extended: number[] = [];
+  const ext = await createCamelRunMcpExtension({
+    ...identity, agent: unsigned,
+    onLongCall: (_id, ms) => { extended.push(ms); return undefined; },
+  });
   const tool = ext.tools!.find(tool => tool.name === "compute__exec")!;
   await tool.execute({ timeoutMs: 900_000 }, {} as never, {} as never);
+  await tool.execute({ timeoutMs: 960_001 }, {} as never, {} as never);
+  await tool.execute({ timeoutMs: 300_000 }, {} as never, {} as never);
   await tool.execute({}, {} as never, {} as never);
-  assert.deepEqual(deadlines, [1_620_000, 300_000]);
+  assert.deepEqual(extended, [1_620_000, 1_680_000]);
+  assert.deepEqual(deadlines, [1_620_000, 1_680_000, 300_000, 300_000]);
   assert.deepEqual(calls.map(c => c.ms), deadlines);
 });
 
 test("MCP workflow hard ceiling follows the transport, browser stays unchanged", () => {
   const args = { timeoutMs: 900_000 };
   assert.equal(slowCallCeilingMs({ toolName: "compute__exec", extensionName: "camelrun-mcp", args }), 1_630_000);
+  assert.equal(slowCallCeilingMs({ toolName: "compute__exec", extensionName: "camelrun-mcp", args: { timeoutMs: 960_001 } }), 1_690_000);
+  assert.equal(slowCallCeilingMs({ toolName: "compute__fixed", extensionName: "camelrun-mcp", mcpTimeoutMs: 1_680_001 }), 1_690_000);
   assert.equal(slowCallCeilingMs({ toolName: "browser_open", extensionName: "camelrun-browser", args }), 310_000);
 });
 

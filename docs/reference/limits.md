@@ -243,7 +243,7 @@ See [Images](../guides/images.md).
 | --- | --- |
 | A tool result the model reads | 32,000 characters; a longer one is saved whole (up to 700 KB) to `/workspace/tool-results/<toolCallId>.txt` (with `fileTools: false`, read from code) |
 | Attached tool call deadline (tools in your process) | 15 s without an answer by default; a tool's own `timeoutMs` from 1 s to 20 minutes |
-| Remote MCP server call deadline | 300 s by default. A numeric `timeoutMs` tool argument above 300,000 ms and up to 960,000 ms adds 12 minutes to the requested duration for I/O and delivery. A server with `auth.type = "runtime"` can declare a total deadline with `_meta["agent-runtime/timeoutMs"]` on the tool in `tools/list`. The longest budget wins, up to 1,680,000 ms. Larger requests fail before dispatch. |
+| Remote MCP server call deadline | 300 s by default. For a finite numeric `timeoutMs` tool argument above 300,000 ms, camelRun adds 12 minutes to the requested duration for I/O and delivery. A server with `auth.type = "runtime"` can declare a total deadline with `_meta["agent-runtime/timeoutMs"]` on the tool in `tools/list`. The longest budget wins. camelRun caps the transport deadline at 1,680,000 ms and passes the original arguments to the tool. |
 | OpenAPI operation deadline | the source's `timeoutMs` (1 s to 20 minutes), default 30 s |
 | Progress | each progress notification restarts a call's deadline, up to 20 minutes in all. Progress events are published at most every 250 ms per call |
 | One MCP result from the SDKs (a tool's return value) | 1 MiB of JSON |
