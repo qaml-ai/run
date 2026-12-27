@@ -37,6 +37,17 @@ describe("assertSandboxPolicyConfirmed", () => {
     const c = sandboxPolicyKey(sandboxPolicyKeys(LIMITED, READ_ONLY));
     assert.equal(new Set(["", a, b, c]).size, 4);
   });
+  it("does not collide when a component contains the legacy `|` delimiter", () => {
+    // A workspace access key containing `|` must not be mistaken for extra trailing policy fields.
+    const workspaceWithPipe = sandboxPolicyKey({ networkKey: "", accessKey: "rop:a|b" });
+    const workspaceAndEnv = sandboxPolicyKey({ networkKey: "", accessKey: "rop:a", envKey: "b" });
+    assert.notEqual(workspaceWithPipe, workspaceAndEnv);
+    const allFields = sandboxPolicyKey({
+      networkKey: "net|x", accessKey: "acc|y", envKey: "env|z", sizeKey: "size|w", servicesKey: "svc|v",
+    });
+    assert.equal(new Set([workspaceWithPipe, workspaceAndEnv, allFields]).size, 3);
+    assert.ok(workspaceWithPipe.startsWith("\0"));
+  });
 });
 
 /** A camelfs client whose lineage DO echoes the applied keys, or not (code from before policies). */

@@ -60,11 +60,21 @@ export function sandboxPolicyKeys(
 
 /** One string for all ("" when the VM is unrestricted, writable and bare): what a cached VM session is keyed by. */
 export function sandboxPolicyKey(keys: SandboxPolicyKeys): string {
+  const net = keys.networkKey;
+  const access = keys.accessKey;
+  const env = keys.envKey ?? "";
+  const size = keys.sizeKey ?? "";
+  const services = keys.servicesKey ?? "";
+  // The legacy layout is injective while no component contains its `|` delimiter. If one does, encode all five
+  // components structurally under a NUL prefix no legacy key can start with.
+  if ([net, access, env, size, services].some((part) => part.includes("|") || part.includes("\0"))) {
+    return `\0${JSON.stringify([net, access, env, size, services])}`;
+  }
   // Services extend the key only when there are some, so the keys of VMs without them stay as they were.
-  if (keys.servicesKey) return `${keys.networkKey}|${keys.accessKey}|${keys.envKey ?? ""}|${keys.sizeKey ?? ""}|${keys.servicesKey}`;
-  if (keys.sizeKey) return `${keys.networkKey}|${keys.accessKey}|${keys.envKey ?? ""}|${keys.sizeKey}`;
-  if (keys.envKey) return `${keys.networkKey}|${keys.accessKey}|${keys.envKey}`;
-  return keys.networkKey || keys.accessKey ? `${keys.networkKey}|${keys.accessKey}` : "";
+  if (services) return `${net}|${access}|${env}|${size}|${services}`;
+  if (size) return `${net}|${access}|${env}|${size}`;
+  if (env) return `${net}|${access}|${env}`;
+  return net || access ? `${net}|${access}` : "";
 }
 
 /** A policy key as an error may show it: bound credentials' placeholders (in the egress part) are never shown. */
