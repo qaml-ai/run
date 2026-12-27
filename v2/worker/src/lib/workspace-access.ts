@@ -120,8 +120,26 @@ export function hasWorkspacePolicy(access: WorkspaceAccess | undefined): boolean
  * stored keys from #1729.
  */
 export function workspaceAccessKey(access: WorkspaceAccess | undefined): string {
-  const base = access?.readOnly ? "ro" : access?.readOnlyPaths?.length ? `rop:${access.readOnlyPaths.join("\n")}` : "";
+  // `rp;` + percent-encoded JSON is unambiguous for any path (including newlines and `|`) and contains no `|`.
+  // Older code reads `rp;` as an unknown flag prefix and fails closed to read-only. `rop:` keys are legacy.
+  const base = access?.readOnly
+    ? "ro"
+    : access?.readOnlyPaths?.length
+      ? `rp;${encodeURIComponent(JSON.stringify(access.readOnlyPaths))}`
+      : "";
   return `${access?.sessionDir ? "sd;" : ""}${access?.memoryDir ? "md;" : ""}${base}`;
+}
+
+function readOnlyPathsFromKey(payload: string): WorkspaceAccess {
+  try {
+    const parsed: unknown = JSON.parse(decodeURIComponent(payload));
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((p) => typeof p === "string" && p.length > 0)) {
+      return { readOnlyPaths: parsed };
+    }
+  } catch {
+    // fall through: fail closed
+  }
+  return { readOnly: true };
 }
 
 export function accessFromKey(key: string | null | undefined): WorkspaceAccess {
@@ -132,6 +150,7 @@ export function accessFromKey(key: string | null | undefined): WorkspaceAccess {
   if (sessionDir) base = base.slice(3);
   const memoryDir = base.startsWith("md;");
   if (memoryDir) base = base.slice(3);
+  if (base.startsWith("rp;")) return withLinks(readOnlyPathsFromKey(base.slice(3)), { sessionDir, memoryDir });
   // Fail closed: a key from newer code (a flag prefix this code does not know, e.g. after a rollback) is read-only,
   // never writable. The lineage DO's write check reads stored keys with this.
   if (/^[a-z]{2};/.test(base)) return { readOnly: true };
@@ -140,15 +159,19 @@ export function accessFromKey(key: string | null | undefined): WorkspaceAccess {
   return withLinks(out, { sessionDir, memoryDir });
 }
 
-/** Same canonical form as normalizeRelPath (camelfs/objects.ts), so a check cannot be dodged by spelling. */
-function cleanRel(path: string): string {
-  return path
-    .trim()
-    .replaceAll("\\", "/")
-    .replace(/^\/workspace(?=\/|$)/, "")
-    .split("/")
-    .filter((s) => s && s !== ".")
-    .join("/");
+/** Same canonical form as normalizeRelPath (camelfs/objects.ts): resolves `.`/`..`, and null for a path escaping the root. */
+function cleanRel(path: string): string | null {
+  const parts: string[] = [];
+  for (const part of path.trim().replaceAll("\\", "/").replace(/^\/workspace(?=\/|$)/, "").split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (parts.length === 0) return null;
+      parts.pop();
+      continue;
+    }
+    parts.push(part);
+  }
+  return parts.join("/");
 }
 
 /**
@@ -167,6 +190,7 @@ function alwaysWritable(rel: string): boolean {
 export function deniesWrite(access: WorkspaceAccess | undefined, path: string): boolean {
   if (!isRestricted(access)) return false;
   const rel = cleanRel(path);
+  if (rel === null) return true; // escapes the workspace root: fail closed, never writable
   if (alwaysWritable(rel)) return false;
   if (access?.readOnly) return true;
   return (access?.readOnlyPaths ?? []).some((p) => rel === p || rel.startsWith(`${p}/`));
@@ -174,8 +198,10 @@ export function deniesWrite(access: WorkspaceAccess | undefined, path: string): 
 
 /** deniesWrite plus ancestors of a read-only path (removing or renaming one takes the subtree with it). */
 export function deniesRemove(access: WorkspaceAccess | undefined, path: string): boolean {
+  if (!isRestricted(access)) return false;
   if (deniesWrite(access, path)) return true;
   const rel = cleanRel(path);
+  if (rel === null) return true;
   return (access?.readOnlyPaths ?? []).some((p) => rel === "" || p.startsWith(`${rel}/`));
 }
 
