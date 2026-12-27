@@ -2,10 +2,10 @@
   "anthropic": {
     "label": "Claude Managed Agents API",
     "sdk": "@anthropic-ai/sdk",
-    "version": "1.20.0",
+    "version": "1.23.0",
     "repo": "https://github.com/anthropics/anthropic-sdk-typescript",
-    "tag": "sdk-v1.20.0",
-    "commit": "9d82dcc9543ea0772980ba8aa00ded6f878b02f6",
+    "tag": "sdk-v1.23.0",
+    "commit": "bd0947d98665dabee7932e46e961d84e5fd3ece0",
     "license": "Apache-2.0",
     "testsDir": "tests/api-resources/beta",
     "include": [
@@ -55,10 +55,10 @@
   "openai": {
     "label": "OpenAI Agents API",
     "sdk": "openai",
-    "version": "7.74.0",
+    "version": "7.80.0",
     "repo": "https://github.com/openai/openai-node",
-    "tag": "v7.74.0",
-    "commit": "c407729b6b24a1752ff38ab63407c4bd5703be7d",
+    "tag": "v7.80.0",
+    "commit": "b7d62899bfaf7beb84ce1e595a75d78e67ea0ef1",
     "license": "Apache-2.0",
     "testsDir": "tests/api-resources/beta/agents",
     "include": [
@@ -95,10 +95,10 @@
   "terraform": {
     "label": "Anthropic Terraform provider (acceptance tests)",
     "sdk": "anthropics/anthropic",
-    "version": "0.1.0",
+    "version": "0.4.0",
     "repo": "https://github.com/anthropics/terraform-provider-anthropic",
-    "tag": "v0.1.0",
-    "commit": "233e00dea5666a2f6fec5aa607aa6988f7770bcf",
+    "tag": "v0.4.0",
+    "commit": "bad35bf3eb1e21f4280a6785e147e85743d99ff5",
     "license": "Apache-2.0",
     "testsDir": "internal/services",
     "include": [

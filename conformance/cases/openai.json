@@ -1,9 +1,9 @@
 {
  "vendor": "openai",
  "sdk": "openai",
- "version": "7.74.0",
- "tag": "v7.74.0",
- "commit": "c407729b6b24a1752ff38ab63407c4bd5703be7d",
+ "version": "7.80.0",
+ "tag": "v7.80.0",
+ "commit": "b7d62899bfaf7beb84ce1e595a75d78e67ea0ef1",
  "cases": [
   {
    "id": "beta.agents.create#create-only-required-params",
@@ -24,6 +24,9 @@
      "model": "model",
      "compaction": {
       "async": true
+     },
+     "default_environment": {
+      "type": "none"
      },
      "experimental": {
       "time_awareness": true
@@ -91,6 +94,9 @@
     {
      "compaction": {
       "async": true
+     },
+     "default_environment": {
+      "type": "none"
      },
      "experimental": {
       "time_awareness": true
@@ -1006,12 +1012,12 @@
     {
      "events": [
       {
-       "request_id": "request_id",
-       "response": {
-        "decision": "approve",
-        "type": "mcp_tool_call"
+       "outcome": {
+        "input": "string",
+        "max_iterations": 0,
+        "model": "model"
        },
-       "type": "agent.session.input.mcp_approval_request_result"
+       "type": "agent.session.input.set_outcome"
       }
      ]
     }
@@ -1027,12 +1033,12 @@
     {
      "events": [
       {
-       "request_id": "request_id",
-       "response": {
-        "decision": "approve",
-        "type": "mcp_tool_call"
+       "outcome": {
+        "input": "string",
+        "max_iterations": 0,
+        "model": "model"
        },
-       "type": "agent.session.input.mcp_approval_request_result"
+       "type": "agent.session.input.set_outcome"
       }
      ],
      "Idempotency-Key": "x"
@@ -1086,93 +1092,53 @@
    "test": "list: request options and params are passed correctly"
   },
   {
-   "id": "beta.agents.sessions.create#create-only-required-params",
-   "method": "beta.agents.sessions.create",
+   "id": "beta.agents.sessions.outcomeEvaluations.retrieve#retrieve-only-required-params",
+   "method": "beta.agents.sessions.outcomeEvaluations.retrieve",
    "args": [
+    "evaluation_id",
     {
-     "environment": {
-      "type": "none"
-     }
+     "session_id": "session_id",
+     "outcome_id": "outcome_id"
     }
    ],
-   "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
-   "test": "create: only required params"
+   "file": "tests/api-resources/beta/agents/sessions/outcome-evaluations.test.ts",
+   "test": "retrieve: only required params"
   },
   {
-   "id": "beta.agents.sessions.create#create-required-and-optional-params",
-   "method": "beta.agents.sessions.create",
+   "id": "beta.agents.sessions.outcomeEvaluations.list#list-only-required-params",
+   "method": "beta.agents.sessions.outcomeEvaluations.list",
    "args": [
+    "outcome_id",
     {
-     "environment": {
-      "type": "none"
-     },
-     "access_programs": {
-      "cyber": "standard"
-     },
-     "agent": {
-      "compaction": {
-       "async": true
-      },
-      "experimental": {
-       "time_awareness": true
-      },
-      "instructions": "instructions",
-      "model": "model",
-      "multi_agent": {
-       "enabled": true,
-       "max_concurrent_subagents": 1
-      },
-      "reasoning": {
-       "effort": "none",
-       "summary": "concise"
-      },
-      "service_tier": "auto",
-      "text": {
-       "format": {
-        "type": "text"
-       },
-       "verbosity": "low"
-      },
-      "tools": [
-       {
-        "description": "description",
-        "name": "name",
-        "parameters": {
-         "foo": "bar"
-        },
-        "type": "function",
-        "async": true,
-        "defer_loading": true
-       }
-      ]
-     },
-     "agent_id": "agent_id",
-     "expires_after": {
-      "anchor": "last_active_at",
-      "minutes": 1
-     },
-     "input": "x",
-     "metadata": {
-      "foo": "string"
-     },
-     "prompt_cache_options": {
-      "ttl": "30m"
-     },
-     "review": "none",
-     "spend_control": {
-      "limit": 1
-     },
-     "stream": false,
-     "stream_options": {
-      "include_obfuscation": true
-     },
-     "vault_ids": [
-      "string"
-     ]
+     "session_id": "session_id"
     }
    ],
+   "file": "tests/api-resources/beta/agents/sessions/outcome-evaluations.test.ts",
+   "test": "list: only required params"
+  },
+  {
+   "id": "beta.agents.sessions.outcomeEvaluations.list#list-required-and-optional-params",
+   "method": "beta.agents.sessions.outcomeEvaluations.list",
+   "args": [
+    "outcome_id",
+    {
+     "session_id": "session_id",
+     "after": "after",
+     "limit": 1,
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/outcome-evaluations.test.ts",
+   "test": "list: required and optional params"
+  },
+  {
+   "id": "beta.agents.sessions.create#create",
+   "method": "beta.agents.sessions.create",
+   "args": [
+    {}
+   ],
    "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
-   "test": "create: required and optional params"
+   "test": "create"
   },
   {
    "id": "beta.agents.sessions.retrieve#retrieve",
@@ -1256,6 +1222,7 @@
     {
      "after": "after",
      "agent_id": "agent_id",
+     "fleet_id": "fleet_id",
      "limit": 1,
      "metadata": {
       "foo": "string"

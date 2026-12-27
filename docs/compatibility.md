@@ -8,9 +8,9 @@ a local camelRun Worker on every CI run (`conformance/`).
 
 | API | SDK | Pass | Fail | Unsupported | Total | % |
 |---|---|---:|---:|---:|---:|---:|
-| Claude Managed Agents API | `@anthropic-ai/sdk` 1.20.0 | 162 | 0 | 38 | 200 | 81.0% |
-| OpenAI Agents API | `openai` 7.74.0 | 107 | 0 | 0 | 107 | 100.0% |
-| Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.1.0 | 38 | 0 | 10 | 48 | 79.2% |
+| Claude Managed Agents API | `@anthropic-ai/sdk` 1.23.0 | 156 | 6 | 38 | 200 | 78.0% |
+| OpenAI Agents API | `openai` 7.80.0 | 105 | 4 | 0 | 109 | 96.3% |
+| Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.4.0 | 41 | 3 | 10 | 54 | 75.9% |
 
 ## How it is measured
 
@@ -52,8 +52,8 @@ Other vendor material:
 
 ## Claude Managed Agents API
 
-**162/200 cases pass (81.0%)**: 0 fail, 38 unsupported.
-SDK `@anthropic-ai/sdk` 1.20.0; cases from [anthropics/anthropic-sdk-typescript](https://github.com/anthropics/anthropic-sdk-typescript) `tests/api-resources/beta` at `sdk-v1.20.0` (`9d82dcc9543e`), Apache-2.0.
+**156/200 cases pass (78.0%)**: 6 fail, 38 unsupported.
+SDK `@anthropic-ai/sdk` 1.23.0; cases from [anthropics/anthropic-sdk-typescript](https://github.com/anthropics/anthropic-sdk-typescript) `tests/api-resources/beta` at `sdk-v1.23.0` (`bd0947d98665`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
 |---|---:|---:|---:|---:|---:|
@@ -62,7 +62,7 @@ SDK `@anthropic-ai/sdk` 1.20.0; cases from [anthropics/anthropic-sdk-typescript]
 | `deployment_runs` | 4 | 0 | 0 | 4 | 100.0% |
 | `deployments` | 15 | 0 | 0 | 15 | 100.0% |
 | `dreams` | 10 | 0 | 0 | 10 | 100.0% |
-| `environments` | 10 | 0 | 1 | 11 | 90.9% |
+| `environments` | 8 | 2 | 1 | 11 | 72.7% |
 | `environments.work` | 0 | 0 | 16 | 16 | 0.0% |
 | `files` | 9 | 0 | 0 | 9 | 100.0% |
 | `memory_stores` | 11 | 0 | 0 | 11 | 100.0% |
@@ -72,15 +72,20 @@ SDK `@anthropic-ai/sdk` 1.20.0; cases from [anthropics/anthropic-sdk-typescript]
 | `sessions.events` | 6 | 0 | 0 | 6 | 100.0% |
 | `sessions.resources` | 10 | 0 | 0 | 10 | 100.0% |
 | `sessions.threads` | 10 | 0 | 0 | 10 | 100.0% |
-| `skills` | 8 | 0 | 0 | 8 | 100.0% |
-| `skills.versions` | 9 | 0 | 0 | 9 | 100.0% |
+| `skills` | 6 | 2 | 0 | 8 | 75.0% |
+| `skills.versions` | 7 | 2 | 0 | 9 | 77.8% |
 | `tunnels` | 0 | 0 | 18 | 18 | 0.0% |
 | `vaults` | 11 | 0 | 0 | 11 | 100.0% |
 | `vaults.credentials` | 14 | 0 | 0 | 14 | 100.0% |
 
 ### Failing
 
-None.
+- `beta.environments.delete#delete`: response does not decode as the SDK's type: Property 'environment_id' is missing in type '{ id: string; type: "environment_deleted"; }' but required in type '{ id: string; type: "environment_deleted"; environment_id: string; }'.
+- `beta.environments.delete#delete-request-options-and-params-are-passed-correctly`: response does not decode as the SDK's type: Property 'environment_id' is missing in type '{ id: string; type: "environment_deleted"; }' but required in type '{ id: string; type: "environment_deleted"; environment_id: string; }'.
+- `beta.skills.delete#delete`: response does not decode as the SDK's type: Property 'skill_id' is missing in type '{ id: string; type: "skill_deleted"; }' but required in type '{ id: string; type: "skill_deleted"; skill_id: string; }'.
+- `beta.skills.delete#delete-request-options-and-params-are-passed-correctly`: response does not decode as the SDK's type: Property 'skill_id' is missing in type '{ id: string; type: "skill_deleted"; }' but required in type '{ id: string; type: "skill_deleted"; skill_id: string; }'.
+- `beta.skills.versions.delete#delete-only-required-params`: response does not decode as the SDK's type: Property 'skill_version_id' is missing in type '{ id: string; type: "skill_version_deleted"; }' but required in type '{ id: string; type: "skill_version_deleted"; skill_version_id: string; }'.
+- `beta.skills.versions.delete#delete-required-and-optional-params`: response does not decode as the SDK's type: Property 'skill_version_id' is missing in type '{ id: string; type: "skill_version_deleted"; }' but required in type '{ id: string; type: "skill_version_deleted"; skill_version_id: string; }'.
 
 ### Unsupported
 
@@ -101,8 +106,8 @@ The vendor's own API refuses these examples (its documented rules); camelRun ref
 
 ## OpenAI Agents API
 
-**107/107 cases pass (100.0%)**: 0 fail, 0 unsupported.
-SDK `openai` 7.74.0; cases from [openai/openai-node](https://github.com/openai/openai-node) `tests/api-resources/beta/agents` at `v7.74.0` (`c407729b6b24`), Apache-2.0.
+**105/109 cases pass (96.3%)**: 4 fail, 0 unsupported.
+SDK `openai` 7.80.0; cases from [openai/openai-node](https://github.com/openai/openai-node) `tests/api-resources/beta/agents` at `v7.80.0` (`b7d62899bfaf`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
 |---|---:|---:|---:|---:|---:|
@@ -116,7 +121,7 @@ SDK `openai` 7.74.0; cases from [openai/openai-node](https://github.com/openai/o
 | `history_stores.sessions` | 2 | 0 | 0 | 2 | 100.0% |
 | `memory_stores` | 5 | 0 | 0 | 5 | 100.0% |
 | `memory_stores.notes` | 6 | 0 | 0 | 6 | 100.0% |
-| `sessions` | 8 | 0 | 0 | 8 | 100.0% |
+| `sessions` | 6 | 4 | 0 | 10 | 60.0% |
 | `sessions.artifacts` | 5 | 0 | 0 | 5 | 100.0% |
 | `sessions.events` | 4 | 0 | 0 | 4 | 100.0% |
 | `sessions.items` | 2 | 0 | 0 | 2 | 100.0% |
@@ -128,7 +133,10 @@ SDK `openai` 7.74.0; cases from [openai/openai-node](https://github.com/openai/o
 
 ### Failing
 
-None.
+- `beta.agents.sessions.outcomeEvaluations.retrieve#retrieve-only-required-params`: 404 invalid_request_error: Unknown route: GET /agents/sessions/<id>/outcomes/outcome_id/evaluations/evaluation_id. camelRun serves the OpenAI Agents API (beta agents=v1) here.
+- `beta.agents.sessions.outcomeEvaluations.list#list-only-required-params`: 404 invalid_request_error: Unknown route: GET /agents/sessions/<id>/outcomes/outcome_id/evaluations. camelRun serves the OpenAI Agents API (beta agents=v1) here.
+- `beta.agents.sessions.outcomeEvaluations.list#list-required-and-optional-params`: 404 invalid_request_error: Unknown route: GET /agents/sessions/<id>/outcomes/outcome_id/evaluations. camelRun serves the OpenAI Agents API (beta agents=v1) here.
+- `beta.agents.sessions.create#create`: 400 invalid_request_error: `environment` is required: { type: 'none' } or { type: 'openai_hosted', ... }.
 
 ### Unsupported
 
@@ -145,18 +153,17 @@ The vendor's own API refuses these examples (its documented rules); camelRun ref
 - `beta.agents.environments.templates.update#update-request-options-and-params-are-passed-correctly`: the example names a file (`file_id: 'x'`), skill (`skill_id: 'x'`) and packages (`'string'`) that do not exist.
 - `beta.agents.sessions.events.create#create-only-required-params`: the example answers an approval request (`request_id`) that does not exist.
 - `beta.agents.sessions.events.create#create-required-and-optional-params`: the example answers an approval request (`request_id`) that does not exist.
-- `beta.agents.sessions.create#create-only-required-params`: OpenAI: a session needs `agent_id`, or an inline `agent` with a `model`.
 
 3 passing list or stream cases returned no items, so only the page envelope was decoded: `beta.agents.automations.list#list-request-options-and-params-are-passed-correctly`, `beta.agents.sessions.list#list-request-options-and-params-are-passed-correctly`, `beta.agents.vaults.credentials.list#list-request-options-and-params-are-passed-correctly`.
 
 ## Anthropic Terraform provider (acceptance tests)
 
-**38/48 cases pass (79.2%)**: 0 fail, 10 unsupported.
-SDK `anthropics/anthropic` 0.1.0; cases from [anthropics/terraform-provider-anthropic](https://github.com/anthropics/terraform-provider-anthropic) `internal/services` at `v0.1.0` (`233e00dea566`), Apache-2.0.
+**41/54 cases pass (75.9%)**: 3 fail, 10 unsupported.
+SDK `anthropics/anthropic` 0.4.0; cases from [anthropics/terraform-provider-anthropic](https://github.com/anthropics/terraform-provider-anthropic) `internal/services` at `v0.4.0` (`bad35bf3eb1e`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
 |---|---:|---:|---:|---:|---:|
-| `beta_agent` | 7 | 0 | 0 | 7 | 100.0% |
+| `beta_agent` | 9 | 3 | 0 | 12 | 75.0% |
 | `beta_deployment` | 2 | 0 | 0 | 2 | 100.0% |
 | `beta_environment` | 5 | 0 | 0 | 5 | 100.0% |
 | `beta_memory` | 1 | 0 | 0 | 1 | 100.0% |
@@ -167,11 +174,13 @@ SDK `anthropics/anthropic` 0.1.0; cases from [anthropics/terraform-provider-anth
 | `beta_tunnel_certificate` | 0 | 0 | 1 | 1 | 0.0% |
 | `beta_vault` | 4 | 0 | 4 | 8 | 50.0% |
 | `beta_vault_credential` | 7 | 0 | 0 | 7 | 100.0% |
-| `skill` | 5 | 0 | 1 | 6 | 83.3% |
+| `skill` | 6 | 0 | 1 | 7 | 85.7% |
 
 ### Failing
 
-None.
+- `beta_agent/TestAccAgent_customToolPolicy`: After applying this test step, the refresh plan was not empty. - always_allow = {} -> null
+- `beta_agent/TestAccAgent_customToolPolicyDefaults`: After applying this test step, the refresh plan was not empty. - always_allow = {} -> null
+- `beta_agent/TestAccAgent_customToolPolicySetOutsideTerraform`: Pre-apply plan check(s) failed:
 
 ### Unsupported
 
