@@ -13,7 +13,7 @@ import { CamelRun } from "../sdk/src/index.ts";
  * alive. Before renewSlot existed the 600 s TTL was the whole budget, so a run past ten minutes
  * stopped counting towards concurrency_limit and the /ops busy count exactly when it was expensive.
  */
-test("concurrency lease is renewable past its TTL and renewal never re-checks the limit", async (t) => {
+test("concurrency lease is renewable past its TTL, and a lapsed lease cannot reclaim a reassigned slot", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "native-concurrency-slot-"));
   const config = join(dir, "wrangler.json");
   const admin = "fixture-slot-admin";
@@ -95,6 +95,23 @@ test("concurrency lease is renewable past its TTL and renewal never re-checks th
   assert.equal((await slot("release", { runId: "run-a" })).status, 200);
   assert.equal(await busy(), 0);
   assert.equal((await slot("acquire", { runId: "run-b", agentId: "agent-b" })).status, 200);
+  assert.equal(await busy(), 1);
+
+  // A lapsed lease cannot reclaim a slot that was reassigned to another run.
+  assert.equal((await slot("release", { runId: "run-b" })).status, 200);
+  assert.equal((await slot("acquire", { runId: "run-lapsed", agentId: "agent-lapsed", ttlMs: 400 })).status, 200);
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(await busy(), 0);
+  assert.equal((await slot("acquire", { runId: "run-next", agentId: "agent-next" })).status, 200);
+  assert.equal(await busy(), 1);
+  const reclaimed = await slot<{ error?: { code: string } }>("renew", { runId: "run-lapsed", agentId: "agent-lapsed", ttlMs: 60_000 });
+  assert.equal(reclaimed.status, 429);
+  assert.equal(reclaimed.json.error?.code, "concurrency_limit_exceeded");
+  assert.equal(await busy(), 1);
+  // Once the slot is free, the same late renewal can re-admit the run.
+  assert.equal((await slot("release", { runId: "run-next" })).status, 200);
+  const readmitted = await slot<{ expiresAt: number }>("renew", { runId: "run-lapsed", agentId: "agent-lapsed", ttlMs: 60_000 });
+  assert.equal(readmitted.status, 200);
   assert.equal(await busy(), 1);
 });
 
