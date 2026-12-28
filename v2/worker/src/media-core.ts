@@ -53,8 +53,49 @@ const MINIMAL_PNG_BYTES = new Uint8Array([
   0x60, 0x82,
 ]);
 
-/** The image model when a request names none (docs/guides/images.md). */
+/** Shared REST and hosted MCP defaults. Realtime models cannot synthesize a file at /audio/speech. */
 export const DEFAULT_IMAGE_MODEL = "gpt-image-2.5-flare";
+export const DEFAULT_TRANSCRIPTION_MODEL = "gpt-transcribe";
+export const DEFAULT_SPEECH_MODEL = "gpt-4o-mini-tts";
+
+// V2-L107. These shutdowns apply to OpenAI, including its regional hosts. An OpenAI-compatible
+// tenant endpoint may have a different schedule. https://developers.openai.com/api/docs/deprecations
+const LEGACY_OPENAI_TTS = new Set([
+  "gpt-4o-mini-tts", "gpt-4o-mini-tts-2025-03-20", "gpt-4o-mini-tts-2025-12-15", "tts-1", "tts-1-hd",
+]);
+const LEGACY_GPT_TRANSCRIBE = new Set([
+  "gpt-4o-transcribe", "gpt-4o-transcribe-diarize", "gpt-4o-mini-transcribe",
+  "gpt-4o-mini-transcribe-2025-03-20", "gpt-4o-mini-transcribe-2025-12-15",
+]);
+const REALTIME_ONLY = new Set(["gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gpt-live-transcribe"]);
+
+function assertAudioAvailable(base: string, model: string): void {
+  if (!LEGACY_OPENAI_TTS.has(model) && model !== "whisper-1" && !LEGACY_GPT_TRANSCRIBE.has(model)) return;
+  if (!/(^|\.)api\.openai\.com$/.test(new URL(base).hostname)) return;
+  if (LEGACY_OPENAI_TTS.has(model)) {
+    if (Date.now() >= Date.UTC(2027, 0, 6)) {
+      throw new ApiError(400, "model_retired", `OpenAI retired '${model}' for speech files. For live audio, use /v2/voice/calls with a WebRTC offer. Realtime does not support /v2/speech.`);
+    }
+    return;
+  }
+  const shutdown = model === "gpt-4o-mini-transcribe-2025-03-20" ? Date.UTC(2027, 0, 20) : Date.UTC(2027, 1, 26);
+  if (Date.now() >= shutdown) {
+    throw new ApiError(400, "model_retired",
+      `OpenAI retired '${model}'. Use '${DEFAULT_TRANSCRIPTION_MODEL}' for recorded audio without timestamps or speaker labels.`,
+      { replacement: DEFAULT_TRANSCRIPTION_MODEL });
+  }
+}
+
+// Normalize known OpenAI names once, before selecting the wire format, price and settlement ID.
+// A tenant's custom deployment name can be case-sensitive and may include slashes.
+function mediaModel(value: unknown, fallback: string): string {
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (!raw) return fallback;
+  const id = raw.toLowerCase().replace(/^openai(?:-responses)?\//, "");
+  if (LEGACY_OPENAI_TTS.has(id) || LEGACY_GPT_TRANSCRIBE.has(id) || REALTIME_ONLY.has(id)
+      || Object.hasOwn(TRANSCRIPTION_USD_PER_MINUTE, id) || Object.hasOwn(IMAGE_TOKEN_PRICES, id)) return id;
+  return raw;
+}
 
 // V2-L92. OpenAI's media IDs live outside the agent catalog. A tenant key skips platform price checks,
 // so check for retirements separately before uploading the request or charging for it.
@@ -393,13 +434,17 @@ async function resolveOpenAiMedia(
     throw new ApiError(503, "missing_provider_key", opts.missingKeyMessage);
   }
   const useUpstream = !mock;
-  if (useUpstream && opts.model) assertOpenAiMediaModel(opts.model);
+  const base = openAiBase(env, cred);
+  if (useUpstream && opts.model) {
+    assertOpenAiMediaModel(opts.model);
+    assertAudioAvailable(base, opts.model);
+  }
   if (useUpstream && platformKey) opts.checkPlatformPrice?.();
   if (useUpstream) opts.validateUpstream?.();
   if (useUpstream && platformKey && opts.checkPlatformPrice) {
     await assertPlatformBalance(env, tenantId);
   }
-  return { apiKey, platformKey, base: openAiBase(env, cred), useUpstream };
+  return { apiKey, platformKey, base, useUpstream };
 }
 
 async function postOpenAiMedia(
@@ -507,15 +552,35 @@ const SPEECH_USD_PER_MILLION_CHARS: Record<string, number> = {
 
 /** USD for `characters` of speech on `model`; null when the model has no known price (never a guessed rate or floor). */
 export function speechCostUsd(model: string, characters: number): number | null {
-  const rate = SPEECH_USD_PER_MILLION_CHARS[model];
-  if (rate === undefined) return null;
+  const id = mediaModel(model, "");
+  if (!Object.hasOwn(SPEECH_USD_PER_MILLION_CHARS, id)) return null;
+  const rate = SPEECH_USD_PER_MILLION_CHARS[id]!;
   return Number(((Math.max(0, characters) * rate) / 1_000_000).toFixed(8));
 }
 
 /** Platform-key transcription price in USD per minute of audio (OpenAI list prices). */
 export const TRANSCRIPTION_USD_PER_MINUTE: Record<string, number> = {
+  "gpt-transcribe": 0.0045,
   "whisper-1": 0.006,
 };
+
+interface TranscriptionResponse {
+  text?: string;
+  language?: string | null;
+  languages?: { code?: string }[];
+  duration?: number;
+  usage?: { type?: string; seconds?: number };
+}
+
+function transcriptionDuration(data: TranscriptionResponse, gptTranscribe: boolean): number | null {
+  // Whisper's verbose duration can be more precise than its rounded usage.seconds.
+  // Never estimate duration from timestamps, token counts, file size or a client-supplied field.
+  const usageSeconds = data.usage?.type === "duration" ? data.usage.seconds : undefined;
+  for (const seconds of gptTranscribe ? [usageSeconds, data.duration] : [data.duration, usageSeconds]) {
+    if (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0) return seconds;
+  }
+  return null;
+}
 
 export interface TranscribeInput {
   audioBytes?: Uint8Array;
@@ -564,12 +629,15 @@ export async function transcribeAudio(
     if (rawB64) audioBytes = decodeBase64(rawB64, "audioBase64");
   }
 
-  const model = str(input.model) ?? "whisper-1";
+  const model = mediaModel(input.model, DEFAULT_TRANSCRIPTION_MODEL);
+  if (REALTIME_ONLY.has(model)) {
+    throw new ApiError(400, "invalid_request", `'${model}' requires Realtime. Use '${DEFAULT_TRANSCRIPTION_MODEL}' for recorded audio.`);
+  }
   const language = str(input.language) ?? "";
   const hintText = typeof input.prompt === "string" ? input.prompt : "";
   const { filename, contentType } = resolveAudioFileMeta(explicitFilename, explicitContentType);
   const mediaId = randomId("aud", 8);
-  const ratePerMinute = TRANSCRIPTION_USD_PER_MINUTE[model];
+  const ratePerMinute = Object.hasOwn(TRANSCRIPTION_USD_PER_MINUTE, model) ? TRANSCRIPTION_USD_PER_MINUTE[model] : undefined;
 
   // No key is an error, never a made-up transcript.
   const media = await resolveOpenAiMedia(env, tenantId, {
@@ -577,7 +645,7 @@ export async function transcribeAudio(
     model,
     checkPlatformPrice: () => {
       if (ratePerMinute === undefined) {
-        throw new ApiError(400, "model_price_unknown", `Transcription model '${model}' has no known price on platform credits; use ${Object.keys(TRANSCRIPTION_USD_PER_MINUTE).join(", ")}, or your own OpenAI key`);
+        throw new ApiError(400, "model_price_unknown", `Transcription model '${model}' has no known platform price. Use '${DEFAULT_TRANSCRIPTION_MODEL}' or your own OpenAI key.`);
       }
     },
     validateUpstream: () => {
@@ -595,9 +663,12 @@ export async function transcribeAudio(
     const fd = new FormData();
     fd.append("file", new Blob([audioBytes as BufferSource], { type: contentType }), filename);
     fd.append("model", model);
-    fd.append("response_format", "verbose_json");
+    // GPT-Transcribe accepts JSON and a list of language hints. Keep the original
+    // verbose wire contract for explicit Whisper and unknown BYOK deployments.
+    const gptTranscribe = model === "gpt-transcribe";
+    fd.append("response_format", gptTranscribe || LEGACY_GPT_TRANSCRIBE.has(model) ? "json" : "verbose_json");
     if (hintText) fd.append("prompt", hintText);
-    if (language) fd.append("language", language);
+    if (language) fd.append(gptTranscribe ? "languages[]" : "language", language);
 
     const upstream = await postOpenAiMedia(
       { base: media.base, apiKey: media.apiKey },
@@ -605,13 +676,15 @@ export async function transcribeAudio(
       fd,
       { errorCode: "transcription_failed", label: "transcription", preserve5xxStatus: true },
     );
-    const data = await readUpstreamJson<{ text?: string; language?: string | null; duration?: number }>(
+    const data = await readUpstreamJson<TranscriptionResponse>(
       upstream,
       "transcription_failed",
       "Failed to read upstream transcription response",
     );
-    const rawDuration = Number(data.duration);
-    const durationSeconds = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null;
+    if (typeof data?.text !== "string") {
+      throw new ApiError(502, "transcription_failed", "The provider returned no transcription text");
+    }
+    const durationSeconds = transcriptionDuration(data, gptTranscribe);
     if (media.platformKey && durationSeconds === null) {
       // The price is per minute of audio: without the provider's duration there is nothing true to bill.
       console.error(JSON.stringify({ event: "transcription_duration_unknown", tenantId, model, refId: `tr:${mediaId}` }));
@@ -631,8 +704,8 @@ export async function transcribeAudio(
 
     return {
       id: mediaId,
-      text: data.text ?? "",
-      language: data.language ?? (language || null),
+      text: data.text,
+      language: str(data.languages?.[0]?.code) ?? str(data.language) ?? (language || null),
       durationSeconds,
       model,
       costUsd,
@@ -678,8 +751,14 @@ export async function synthesizeSpeech(
     throw new ApiError(400, "invalid_request", "`input` or `text` is required");
   }
 
-  const model = typeof body.model === "string" && body.model ? body.model : "gpt-4o-mini-tts";
+  const model = mediaModel(body.model, DEFAULT_SPEECH_MODEL);
   const voice = typeof body.voice === "string" && body.voice ? body.voice : "alloy";
+  if (REALTIME_ONLY.has(model)) {
+    throw new ApiError(400, "invalid_request", `'${model}' requires Realtime. Use /v2/voice/calls with a WebRTC offer for live audio.`);
+  }
+  if ((model === "tts-1" || model === "tts-1-hd") && ["ballad", "verse", "marin", "cedar"].includes(voice)) {
+    throw new ApiError(400, "invalid_request", `'${model}' does not support voice '${voice}'. Choose a supported voice such as 'alloy'.`);
+  }
   const format = body.format === undefined ? "mp3" : body.format;
   const mediaId = randomId("tts", 8);
 
@@ -689,7 +768,7 @@ export async function synthesizeSpeech(
     model,
     checkPlatformPrice: () => {
       if (speechCostUsd(model, 0) === null) {
-        throw new ApiError(400, "model_price_unknown", `Speech model '${model}' has no known price on platform credits; use ${Object.keys(SPEECH_USD_PER_MILLION_CHARS).join(", ")}, or your own OpenAI key`);
+        throw new ApiError(400, "model_price_unknown", `Speech model '${model}' has no known platform price. Use your own key with a compatible speech endpoint.`);
       }
     },
   });
@@ -706,7 +785,11 @@ export async function synthesizeSpeech(
       { errorCode: "speech_failed", label: "speech" },
     );
     audioBytes = new Uint8Array(await upstream.arrayBuffer());
-    contentType = upstream.headers.get("content-type") || "audio/mpeg";
+    const defaultType = format === "wav" ? "audio/wav" : format === "pcm" ? "audio/pcm" : "audio/mpeg";
+    contentType = upstream.headers.get("content-type") || defaultType;
+    if (!audioBytes.length || !isAllowedSpeechMime(contentType)) {
+      throw new ApiError(502, "speech_failed", "The provider returned no usable audio");
+    }
     costUsd = media.platformKey ? speechCostUsd(model, speechInput.length)! : 0;
     await settleMediaUsage(env, tenantId, media.platformKey, {
       refId: `tts:${mediaId}`,
@@ -767,7 +850,6 @@ export async function generateImage(
   }
 
   const prompt = body.prompt;
-  const requestedModel = typeof body.model === "string" && body.model.trim() ? body.model.trim() : "";
   const size = typeof body.size === "string" && body.size.trim() ? body.size.trim() : "1024x1024";
   const quality = typeof body.quality === "string" && body.quality.trim() ? body.quality.trim() : undefined;
   const background = typeof body.background === "string" && body.background.trim() ? body.background.trim() : undefined;
@@ -775,8 +857,8 @@ export async function generateImage(
 
   const imageId = randomId("img", 8);
   // The requested model exactly; with none, the documented default. Never rewritten to another model.
-  const model = requestedModel || DEFAULT_IMAGE_MODEL;
-  const imagePrice = IMAGE_TOKEN_PRICES[model];
+  const model = mediaModel(body.model, DEFAULT_IMAGE_MODEL);
+  const imagePrice = Object.hasOwn(IMAGE_TOKEN_PRICES, model) ? IMAGE_TOKEN_PRICES[model] : undefined;
 
   // No key is an error, never a placeholder image.
   const media = await resolveOpenAiMedia(env, tenantId, {

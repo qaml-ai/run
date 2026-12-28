@@ -783,9 +783,34 @@ when the response omits cost. Estimates use live rates, including UTC price wind
   A question without a usable answer fails with `502 decision_answer_missing`.
   `fallbackModels` (opt-in, up to 3) is tried in order on a host failure; answers carry `model`, `host`,
   `costUsd` and, after a fallback, `fallbackFrom`. See `docs/guides/decisions.md` ("In v2").
-- `POST /v2/voice/sessions`: `{ agentIdOrKey, provider: "openai | elevenlabs", voice?: string }` -> `{ sessionId, provider, clientSecret, wsUrl }` (backed by `VoiceDO`, plus `POST /v2/voice/sessions/:id/tool` bridge to `AgentDO`).
+- `POST /v2/voice/calls` starts a live call for an existing session. For OpenAI WebRTC, pass
+  `{ agent: "agt_...", provider: "openai", subject: "user-42", sdp: offer }` with a team key. With a session
+  token omit `subject` and `keyScope`. Read `connect.sdpAnswer` on the 201 response. OpenAI calls default
+  to `gpt-realtime-2.1` and `alloy`. You can request `gpt-realtime-2.1-mini` when your provider and region
+  support it. The Realtime voice list excludes `nova`, `onyx` and `fable`. Check retention and pricing before
+  switching. A live call can change the wording of a script and does not return an audio file.
 - Channels: see [Channels](#channels) below.
 - `POST /v2/transcriptions`, `POST /v2/speech`, `POST /v2/images`, `GET /v2/images/:id` (backed by R2).
+  On platform credit these endpoints require a paid balance. `POST /v2/images` defaults to `gpt-image-2.5-flare`
+  at `1024x1024`. Send `{ prompt, model?, size?, quality?, background?, images? }` with optional references
+  for edits. The result includes `id`, `url`, `contentType`, `sizeBytes` and `costUsd`. Pricing uses reported token
+  counts. Retired image IDs fail with `400 image_model_unsupported` before generation or editing.
+- `POST /v2/transcriptions` and hosted MCP `media_write` with `action: "transcribe"` default to
+  [`gpt-transcribe`](https://developers.openai.com/api/docs/models/gpt-transcribe) at $0.0045/minute.
+  Send multipart `file` or JSON `audioBase64` with an optional `filename`, `language` hint and `prompt`.
+  The JSON result includes `id`, `text`, `language` (first detected code, hint or null), `durationSeconds`,
+  `model` and `costUsd`. There are no word timestamps or speaker labels. An explicit `whisper-1` still
+  uses verbose JSON upstream at $0.006/minute until OpenAI retires it on February 26, 2027.
+  Platform billing requires a reported audio duration. Missing duration returns `502 transcription_duration_unknown`
+  without a debit. On your own key, the duration can be null and any catalog cost is informational.
+- `POST /v2/speech` and hosted MCP `media_write` with `action: "speech"` default to `gpt-4o-mini-tts`,
+  `alloy` and `mp3`. Pass `input` and optionally `voice` and `format` (`mp3`, `wav` or `pcm`).
+  REST returns raw audio with `X-Media-Id` and `X-Cost-Usd`. MCP returns a signed media URL.
+  Platform rates per million input characters are $15 for the default or `tts-1` and $30 for `tts-1-hd`.
+  [OpenAI retires all three](https://developers.openai.com/api/docs/guides/text-to-speech) on January 6, 2027.
+  Its replacement requires a live Realtime connection. Sending a Realtime model to `/v2/speech` returns
+  `400 invalid_request`. After shutdown, direct OpenAI requests for retired audio IDs return `400 model_retired`,
+  including requests that use the speech default. Other OpenAI-compatible endpoints have their own schedules.
 - `POST /v2/media`: upload a raster image once (raw `image/png`, `image/jpeg`, `image/webp`, or `image/gif`, or JSON `{ data: "<base64>", contentType?: string }`, up to 10 MiB and 4096×4096 px; WebP and GIF first frames are converted to PNG). Returns `{ id, url: "/v2/images/:id?exp=...&sig=...", expiresAt, contentType, width, height, sizeBytes }` where `id` (`img_...`) can be referenced in `POST /v2/images/render` `files`. Uploaded media requires either the owning tenant's bearer token or the short-lived HMAC-signed URL (`Cache-Control: private`; unauthenticated requests return `401` and cross-tenant requests return `404`).
 - `GET /v2/media/:id` / `GET /v2/images/:id`: serves tenant media; generated images from `POST /v2/images` remain publicly cacheable, while `POST /v2/media` uploads require tenant bearer auth or a valid signed `?exp=...&sig=...` link.
 - `DELETE /v2/media/:id`: deletes a tenant-owned `img_...` object from R2, returning `{ ok: true, id, deleted: true }` (`404 media_not_found` if missing or owned by another tenant).

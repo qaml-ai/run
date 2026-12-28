@@ -20,6 +20,9 @@ import { lazy } from "./lib/lazy.ts";
 import { apiError } from "./lib/reliable.ts";
 import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
 import {
+  DEFAULT_IMAGE_MODEL,
+  DEFAULT_SPEECH_MODEL,
+  DEFAULT_TRANSCRIPTION_MODEL,
   deleteMediaObject,
   generateImage,
   getMediaMetadata,
@@ -154,8 +157,8 @@ const mediaToolSchemas = lazy(() => {
       audioBase64: z.string().optional().describe("Base64 audio for transcribe (or pass mediaId tts_...)"),
       filename: z.string().optional().describe("Audio filename hint"),
       contentType: z.string().optional().describe("MIME type for transcribe or upload_media"),
-      model: z.string().optional().describe("Transcription, speech or image model ID"),
-      language: z.string().optional().describe("Language code for transcribe"),
+      model: z.string().optional().describe(`Defaults to ${DEFAULT_TRANSCRIPTION_MODEL} for files, ${DEFAULT_SPEECH_MODEL} for speech (OpenAI shutdown January 6, 2027), or ${DEFAULT_IMAGE_MODEL} for images. Realtime requires a voice call.`),
+      language: z.string().optional().describe("Language hint for file transcription. Returns text without timestamps or speaker labels."),
       prompt: z.string().optional().describe("Prompt or transcription hint"),
       text: z.string().optional().describe("Text for speech or hint for transcribe"),
       input: z.string().optional().describe("Text for speech"),

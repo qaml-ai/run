@@ -106,11 +106,17 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     if (path === "/v1/audio/transcriptions") {
       const planned = nextTranscriptionResponse ?? {
         status: 200,
-        body: { text: "hello world", language: "english", duration: 30 },
+        body: { text: "hello world", languages: [{ code: "en" }], usage: { type: "duration", seconds: 30 } },
       };
       nextTranscriptionResponse = undefined;
       res.writeHead(planned.status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(planned.body));
+      return;
+    }
+
+    if (path === "/v1/audio/speech") {
+      res.writeHead(200, { "Content-Type": "audio/mpeg" });
+      res.end(BINARY_AUDIO_BYTES);
       return;
     }
 
@@ -203,11 +209,48 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     fetch: fetcher,
   });
 
-  await t.test("POST /v2/transcriptions decodes standard base64, requests verbose_json, computes Whisper cost, and returns language + durationSeconds", async () => {
+  await t.test("SDK examples use the server defaults and return file metadata, bytes and costs", async () => {
     const start = captured.length;
     nextTranscriptionResponse = {
       status: 200,
-      body: { text: "Roll for initiative", language: "en", duration: 30 },
+      body: { text: "bonjour", languages: [{ code: "fr" }, { code: "en" }], usage: { type: "duration", seconds: 3.5 } },
+    };
+    const transcript = await clientWithKey.media.transcribe({ file: BINARY_AUDIO_BYTES, filename: "clip.wav" });
+    assert.equal(transcript.text, "bonjour");
+    assert.equal(transcript.language, "fr");
+    assert.equal(transcript.model, "gpt-transcribe");
+    assert.equal(transcript.durationSeconds, 3.5);
+    assert.equal(transcript.costUsd, 0.0002625);
+    assert.deepEqual(captured[start]?.formFields, { model: ["gpt-transcribe"], response_format: ["json"] });
+    assert.deepEqual(captured[start]?.formFiles?.[0]?.bytes, BINARY_AUDIO_BYTES);
+
+    const speech = await clientWithKey.media.speech({ input: "Welcome." });
+    assert.equal(speech.contentType, "audio/mpeg");
+    assert.deepEqual(speech.audio, BINARY_AUDIO_BYTES);
+    assert.match(speech.id!, /^tts_/);
+    assert.equal(speech.costUsd, 0);
+    assert.deepEqual(captured[start + 1]?.json, {
+      model: "gpt-4o-mini-tts", voice: "alloy", input: "Welcome.", response_format: "mp3",
+    });
+
+    const image = await clientWithKey.media.generateImage({ prompt: "A camel" });
+    assert.deepEqual(captured[start + 2]?.json, { prompt: "A camel", size: "1024x1024", model: "gpt-image-2.5-flare" });
+    assert.equal(image.url, `/v2/images/${image.id}`);
+    assert.equal(image.sizeBytes, GENERATED_IMAGE_BYTES.length);
+    assert.deepEqual((await clientWithKey.media.getImage(image.id)).data, GENERATED_IMAGE_BYTES);
+    await clientWithKey.media.generateImage({ prompt: "Add a hat", images: [{ mediaId: image.id }] });
+    const edit = captured[start + 3]!;
+    assert.equal(edit.path, "/v1/images/edits");
+    assert.deepEqual(edit.formFields, { prompt: ["Add a hat"], size: ["1024x1024"], model: ["gpt-image-2.5-flare"] });
+    assert.equal(edit.formFiles?.[0]?.field, "image");
+    assert.deepEqual(edit.formFiles?.[0]?.bytes, GENERATED_IMAGE_BYTES);
+  });
+
+  await t.test("POST /v2/transcriptions decodes standard base64, uses GPT-Transcribe JSON, language hints and reported duration for billing", async () => {
+    const start = captured.length;
+    nextTranscriptionResponse = {
+      status: 200,
+      body: { text: "Roll for initiative", languages: [{ code: "en" }], usage: { type: "duration", seconds: 30 }, duration: 31 },
     };
     const res = await worker.fetch(`${origin}/v2/transcriptions`, {
       method: "POST",
@@ -235,16 +278,18 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     assert.equal(data.text, "Roll for initiative");
     assert.equal(data.language, "en");
     assert.equal(data.durationSeconds, 30);
-    assert.equal(data.model, "whisper-1");
-    assert.equal(data.costUsd, 0.003);
+    assert.equal(data.model, "gpt-transcribe");
+    assert.equal(data.costUsd, 0.00225);
 
     assert.equal(captured.length, start + 1);
     const req = captured[start]!;
     assert.equal(req.path, "/v1/audio/transcriptions");
-    assert.deepEqual(req.formFields?.model, ["whisper-1"]);
-    assert.deepEqual(req.formFields?.response_format, ["verbose_json"]);
+    assert.deepEqual(req.formFields?.model, ["gpt-transcribe"]);
+    assert.deepEqual(req.formFields?.response_format, ["json"]);
     assert.deepEqual(req.formFields?.prompt, ["role, roll"]);
-    assert.deepEqual(req.formFields?.language, ["en"]);
+    assert.deepEqual(req.formFields?.["languages[]"], ["en"]);
+    assert.equal(req.formFields?.language, undefined);
+    assert.equal(req.formFields?.["timestamp_granularities[]"], undefined);
     assert.equal(req.formFiles?.length, 1);
     assert.equal(req.formFiles![0]!.field, "file");
     assert.equal(req.formFiles![0]!.name, "audio.webm");
@@ -256,7 +301,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     const start = captured.length;
     nextTranscriptionResponse = {
       status: 200,
-      body: { text: "short clip", duration: 0.2 },
+      body: { text: "short clip", languages: [], usage: { type: "duration", seconds: 0.2 } },
     };
     const res1 = await worker.fetch(`${origin}/v2/transcriptions`, {
       method: "POST",
@@ -274,7 +319,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     const body1 = (await res1.json()) as { language: string | null; durationSeconds: number; costUsd: number };
     assert.equal(body1.language, "fr");
     assert.equal(body1.durationSeconds, 0.2);
-    assert.equal(body1.costUsd, Number(((0.2 / 60) * 0.006).toFixed(8)), "per minute of audio, no minimum charge");
+    assert.equal(body1.costUsd, Number(((0.2 / 60) * 0.0045).toFixed(8)), "per minute of audio, no minimum charge");
     assert.deepEqual(captured[start]!.formFiles![0]!.bytes, BINARY_AUDIO_BYTES);
     assert.equal(captured[start]!.formFiles![0]!.name, "clip.ogg");
     assert.equal(captured[start]!.formFiles![0]!.type, "audio/ogg");
@@ -282,7 +327,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     // No duration reported: on the tenant's own key nothing is billed and nothing is made up
     nextTranscriptionResponse = {
       status: 200,
-      body: { text: "no duration" },
+      body: { text: "no duration", usage: { type: "tokens", input_tokens: 45, output_tokens: 2 } },
     };
     const res2 = await worker.fetch(`${origin}/v2/transcriptions`, {
       method: "POST",
@@ -299,15 +344,15 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     assert.equal(body2.costUsd, 0);
   });
 
-  await t.test("POST /v2/transcriptions supports multipart/form-data with file, model, prompt, language", async () => {
+  await t.test("POST /v2/transcriptions keeps explicit Whisper multipart, verbose duration, language and price", async () => {
     const start = captured.length;
     nextTranscriptionResponse = {
       status: 200,
-      body: { text: "multipart speech", language: "spanish", duration: 12 },
+      body: { text: "multipart speech", language: "spanish", duration: 12, usage: { type: "duration", seconds: 13 } },
     };
     const form = new FormData();
     form.append("file", new File([BINARY_AUDIO_BYTES], "voice.mp3", { type: "audio/mpeg" }));
-    form.append("model", "whisper-1");
+    form.append("model", "OpenAI/Whisper-1");
     form.append("prompt", "hola");
     form.append("language", "es");
     const serializedForm = new Response(form);
@@ -331,7 +376,9 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
 
     const req = captured[start]!;
     assert.equal(req.path, "/v1/audio/transcriptions");
+    assert.deepEqual(req.formFields?.model, ["whisper-1"]);
     assert.deepEqual(req.formFields?.response_format, ["verbose_json"]);
+    assert.equal(req.formFields?.["languages[]"], undefined);
     assert.deepEqual(req.formFields?.prompt, ["hola"]);
     assert.deepEqual(req.formFields?.language, ["es"]);
     assert.equal(req.formFiles![0]!.name, "voice.mp3");
@@ -339,10 +386,39 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     assert.deepEqual(req.formFiles![0]!.bytes, BINARY_AUDIO_BYTES);
   });
 
+  await t.test("BYOK preserves custom names and supports explicit legacy GPT file models with JSON", async () => {
+    for (const [model, format] of [["tenant/Custom-STT", "verbose_json"], ["gpt-4o-mini-transcribe", "json"]] as const) {
+      const result = await clientWithKey.media.transcribe({ audioBase64: BINARY_AUDIO_STD_B64, model, language: "en" });
+      assert.equal(result.model, model);
+      assert.equal(result.costUsd, 0);
+      assert.deepEqual(captured.at(-1)?.formFields, { model: [model], response_format: [format], language: ["en"] });
+    }
+    await clientWithKey.media.speech({ input: "Hi", model: "tenant/Voice", voice: "Accent", format: "wav" });
+    assert.deepEqual(captured.at(-1)?.json, { model: "tenant/Voice", voice: "Accent", input: "Hi", response_format: "wav" });
+  });
+
+  await t.test("file endpoints reject incompatible Realtime models and voices before BYOK egress", async () => {
+    const start = captured.length;
+    for (const [path, body] of [
+      ["speech", { input: "Hi", model: "openai/gpt-realtime-2.1-mini" }],
+      ["speech", { input: "Hi", model: "tts-1-hd", voice: "marin" }],
+      ["transcriptions", { audioBase64: BINARY_AUDIO_STD_B64, model: "gpt-live-transcribe" }],
+    ] as const) {
+      const res = await worker.fetch(`${origin}/v2/${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${withKey.apiKey}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 400);
+      assert.equal(((await res.json()) as { error: { code: string } }).error.code, "invalid_request");
+    }
+    assert.equal(captured.length, start);
+  });
+
   await t.test("POST /v2/transcriptions propagates upstream non-2xx errors instead of returning fake text", async () => {
     nextTranscriptionResponse = {
       status: 429,
-      body: { error: { message: "Rate limit exceeded on Whisper" } },
+      body: { error: { message: "Rate limit exceeded on GPT-Transcribe" } },
     };
     const res = await worker.fetch(`${origin}/v2/transcriptions`, {
       method: "POST",
@@ -355,7 +431,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     assert.equal(res.status, 429);
     const err = (await res.json()) as { error: { code: string; message: string } };
     assert.equal(err.error.code, "transcription_failed");
-    assert.match(err.error.message, /Rate limit exceeded on Whisper/);
+    assert.match(err.error.message, /Rate limit exceeded on GPT-Transcribe/);
   });
 
   await t.test("POST /v2/transcriptions: mock/* models are canned; no key is missing_provider_key", async () => {

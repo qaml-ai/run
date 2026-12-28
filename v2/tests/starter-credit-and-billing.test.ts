@@ -1110,6 +1110,7 @@ test("reserve tenants retain the worker default at zero cash; their monthly cap 
 
 test("media and voice require cash and refuse even funded tenants at their monthly cap", async t => {
   const { tenant, env, settle } = await setup(t, 0, 0.25);
+  env.MEDIA_OPENAI_BASE_URL = "http://127.0.0.1:9/v1";
   const voice = new VoiceCallDO({ storage: { get: async () => undefined } } as unknown as DurableObjectState, env);
   const requests = [
     () => handleSpeechRequest(env, "test", new Request("https://test/v2/speech", {

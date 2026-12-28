@@ -151,6 +151,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
         AZURE_OPENAI_SOL_ENDPOINT: upstreamUrl,
         AZURE_OPENAI_SOL_API_KEY: "platform-azure-key",
         OPENAI_API_KEY: "platform-openai-test",
+        MEDIA_OPENAI_BASE_URL: upstreamUrl,
         ANTHROPIC_API_KEY: "platform-anthropic-key",
       },
       r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "test-media-bucket" }],

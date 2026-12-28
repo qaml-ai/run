@@ -117,7 +117,7 @@ test("media endpoints enforce platform balance gate and settle BYOK at $0 with b
     const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
     if (pathname === "/v1/audio/transcriptions") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ text: "hello world", language: "en", duration: 30 }));
+      res.end(JSON.stringify({ text: "hello world", languages: [{ code: "en" }], usage: { type: "duration", seconds: 30 } }));
       return;
     }
     if (pathname === "/v1/audio/speech") {
@@ -194,11 +194,11 @@ test("media endpoints enforce platform balance gate and settle BYOK at $0 with b
   const byokTr = await handleTranscriptionRequest(
     byokEnv,
     "t_byok",
-    jsonReq("/v2/transcriptions", { audioBase64: SAMPLE_AUDIO_B64 }),
+    jsonReq("/v2/transcriptions", { audioBase64: SAMPLE_AUDIO_B64, model: "openai/GPT-TRANSCRIBE" }),
   );
   assert.equal(byokTr.status, 200);
   const byokTrJson = (await byokTr.json()) as { costUsd: number };
-  assert.equal(byokTrJson.costUsd, 0.003, "catalog cost remains informational in JSON response");
+  assert.equal(byokTrJson.costUsd, 0.00225, "catalog cost remains informational in JSON response");
 
   const byokImg = await handleImageGenerateRequest(
     byokEnv,
@@ -231,15 +231,17 @@ test("media endpoints enforce platform balance gate and settle BYOK at $0 with b
   await handleTranscriptionRequest(
     fundedEnv,
     "t_funded",
-    jsonReq("/v2/transcriptions", { audioBase64: SAMPLE_AUDIO_B64 }),
+    jsonReq("/v2/transcriptions", { audioBase64: SAMPLE_AUDIO_B64, model: " OpenAI-Responses/GPT-TRANSCRIBE " }),
   );
   await handleImageGenerateRequest(
     fundedEnv,
     "t_funded",
-    jsonReq("/v2/images", { prompt: "funded camel" }),
+    jsonReq("/v2/images", { prompt: "funded camel", model: " OpenAI/GPT-IMAGE-2.5-FLARE " }),
   );
   assert.equal(fundedSettlements.length, 2);
-  assert.equal(fundedSettlements[0]!.costUsd, 0.003);
+  assert.equal(fundedSettlements[0]!.model, "gpt-transcribe");
+  assert.equal(fundedSettlements[1]!.model, "gpt-image-2.5-flare");
+  assert.equal(fundedSettlements[0]!.costUsd, 0.00225);
   assert.equal(fundedSettlements[0]!.byok, undefined);
   assert.equal(fundedSettlements[1]!.costUsd, 0.0301);
   assert.equal(fundedSettlements[1]!.byok, undefined);

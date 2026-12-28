@@ -14,7 +14,7 @@ const PNG_1X1_B64 =
 const SAMPLE_AUDIO_B64 = Buffer.from(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])).toString("base64");
 
 test("POST /v2/speech is billed per character on the platform key and surfaces upstream and settlement failures", { timeout: 60_000 }, async (t) => {
-  let nextSpeech: { status: number; body: Buffer | string; contentType: string } | undefined;
+  let nextSpeech: { status: number; body: Buffer | string; contentType?: string } | undefined;
   const requests: Array<Record<string, unknown>> = [];
   let upstreamCalls = 0;
   const upstream = createServer(async (req, res) => {
@@ -26,14 +26,14 @@ test("POST /v2/speech is billed per character on the platform key and surfaces u
       requests.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
       const planned = nextSpeech ?? { status: 200, body: Buffer.from(MP3_BYTES), contentType: "audio/mpeg" };
       nextSpeech = undefined;
-      res.writeHead(planned.status, { "Content-Type": planned.contentType });
+      res.writeHead(planned.status, planned.contentType ? { "Content-Type": planned.contentType } : {});
       res.end(planned.body);
       return;
     }
     if (pathname === "/v1/audio/transcriptions") {
       upstreamCalls++;
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ text: "transcribed hello", language: "en", duration: 30 }));
+      res.end(JSON.stringify({ text: "transcribed hello", languages: [{ code: "en" }], usage: { type: "duration", seconds: 30 } }));
       return;
     }
     if (pathname === "/v1/images/generations") {
@@ -129,7 +129,7 @@ export default {
 
   await t.test("a successful synthesis is charged once, per input character", async () => {
     const input = "Welcome to camelRun, the settled edition.";
-    const res = await speech({ input, voice: "alloy" });
+    const res = await speech({ input });
     assert.equal(res.status, 200, await res.clone().text());
     assert.equal(res.headers.get("content-type"), "audio/mpeg");
     assert.deepEqual(new Uint8Array(await res.arrayBuffer()), MP3_BYTES);
@@ -137,7 +137,7 @@ export default {
     assert.ok(mediaId?.startsWith("tts_"));
     const expectedCost = Number(((input.length * 15) / 1_000_000).toFixed(8));
     assert.equal(Number(res.headers.get("x-cost-usd")), expectedCost);
-    assert.equal(requests.at(-1)?.model, "gpt-4o-mini-tts");
+    assert.deepEqual(requests.at(-1), { model: "gpt-4o-mini-tts", voice: "alloy", input, response_format: "mp3" });
 
     const state = await billing();
     assert.equal(Number((10 - state.balanceUsd).toFixed(8)), expectedCost);
@@ -148,6 +148,38 @@ export default {
     const usage = state.usage.find((row) => row.model === "gpt-4o-mini-tts");
     assert.ok(usage);
     assert.equal(usage.inputTokens, input.length);
+  });
+
+  await t.test("a prefixed speech model preserves its pricing, voice and WAV format", async () => {
+    const before = await billing();
+    const input = "The chosen voice.";
+    nextSpeech = { status: 200, body: Buffer.from("RIFF"), contentType: "audio/wav" };
+    const res = await speech({ input, voice: "nova", model: "OpenAI/TTS-1-HD", format: "wav" });
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.equal(res.headers.get("content-type"), "audio/wav");
+    assert.equal(await res.text(), "RIFF");
+    assert.deepEqual(requests.at(-1), { model: "tts-1-hd", voice: "nova", input, response_format: "wav" });
+    const after = await billing();
+    assert.equal(Number((before.balanceUsd - after.balanceUsd).toFixed(8)), input.length * 30 / 1e6);
+    assert.equal(after.usage.find((row) => row.model === "tts-1-hd")?.inputTokens, input.length);
+  });
+
+  await t.test("PCM stays raw, and empty audio or a JSON success is never stored or billed as speech", async () => {
+    const pcm = Buffer.from([0, 100, 1, 0]);
+    nextSpeech = { status: 200, body: pcm };
+    const res = await speech({ input: "Hi", format: "pcm", voice: "coral" });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "audio/pcm");
+    assert.equal(requests.at(-1)?.response_format, "pcm");
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), pcm);
+    const before = await billing();
+    for (const planned of [{ body: "", contentType: "audio/mpeg" }, { body: "{}", contentType: "application/json" }]) {
+      nextSpeech = { status: 200, ...planned };
+      const failed = await speech({ input: "Hi" });
+      assert.equal(failed.status, 502);
+      assert.equal(((await failed.json()) as { error: { code: string } }).error.code, "speech_failed");
+    }
+    assert.deepEqual(await billing(), before);
   });
 
   await t.test("an upstream failure is a 502, never silence, and is not billed", async () => {
@@ -260,7 +292,7 @@ export default {
     assert.equal(byokTr.status, 200, await byokTr.clone().text());
     const byokTrBody = (await byokTr.json()) as { id: string; text: string; costUsd: number };
     assert.equal(byokTrBody.text, "transcribed hello");
-    assert.equal(byokTrBody.costUsd, 0.003);
+    assert.equal(byokTrBody.costUsd, 0.00225);
 
     const byokImg = await worker.fetch(`${origin}/v2/images`, {
       method: "POST",
@@ -292,6 +324,10 @@ export default {
       body: JSON.stringify({ audioBase64: SAMPLE_AUDIO_B64, contentType: "audio/wav" }),
     });
     assert.equal(platTr.status, 200, await platTr.clone().text());
+    const transcript = await platTr.json() as { id: string; model: string; costUsd: number; durationSeconds: number };
+    assert.equal(transcript.model, "gpt-transcribe");
+    assert.equal(transcript.costUsd, 0.00225);
+    assert.equal(transcript.durationSeconds, 30);
     const platImg = await worker.fetch(`${origin}/v2/images`, {
       method: "POST",
       headers,
@@ -299,10 +335,12 @@ export default {
     });
     assert.equal(platImg.status, 200, await platImg.clone().text());
     const afterFunded = await billing();
+    assert.equal(afterFunded.recent.filter((row) => row.refId === `tr:${transcript.id}`).length, 1);
+    assert.equal(afterFunded.recent.find((row) => row.refId === `tr:${transcript.id}`)?.amountUsd, -0.00225);
     assert.equal(
       Number((beforeFunded.balanceUsd - afterFunded.balanceUsd).toFixed(8)),
-      0.0331,
-      "platform transcription ($0.003) + image ($0.0301 from its tokens) must debit balanceUsd",
+      0.03235,
+      "platform transcription ($0.00225) + image ($0.0301 from its tokens) must debit balanceUsd",
     );
   });
 });

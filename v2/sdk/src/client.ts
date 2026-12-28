@@ -603,7 +603,14 @@ export class CamelRun {
         const b64 = typeof json.audioBase64 === "string" ? json.audioBase64 : undefined;
         return { ...(json as unknown as SpeechResult), contentType: typeof json.contentType === "string" ? json.contentType : ct, ...(b64 ? { audio: base64ToBytes(b64) } : {}) };
       }
-      return { audio: new Uint8Array(await res.arrayBuffer()), contentType: ct };
+      const id = res.headers.get("x-media-id");
+      const cost = res.headers.get("x-cost-usd");
+      return {
+        audio: new Uint8Array(await res.arrayBuffer()),
+        contentType: ct,
+        ...(id ? { id } : {}),
+        ...(cost?.trim() && Number.isFinite(Number(cost)) ? { costUsd: Number(cost) } : {}),
+      };
     },
     generateImage: (input: GenerateImageInput): Promise<ImageRecord> => this.requestJson("POST", "/v2/images", input),
     getImage: async (id: string): Promise<ImageRecord> => {

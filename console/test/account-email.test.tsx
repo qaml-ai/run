@@ -319,7 +319,7 @@ describe("verify email page", () => {
     });
     render(<VerifyEmailPage token="tok-other-1" />);
     expect(await screen.findByRole("button", { name: "Switch account" })).toBeTruthy();
-    expect((await screen.findByText(/You're signed in as/)).textContent).toContain("ops@northwind.dev");
+    await waitFor(() => expect(screen.getByText(/You're signed in as/).textContent).toContain("ops@northwind.dev"));
   });
 
   it("can try again after a rate limit", async () => {
