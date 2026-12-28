@@ -1,9 +1,9 @@
 {
  "vendor": "anthropic",
  "sdk": "@anthropic-ai/sdk",
- "version": "1.20.0",
- "tag": "sdk-v1.20.0",
- "commit": "9d82dcc9543ea0772980ba8aa00ded6f878b02f6",
+ "version": "1.25.0",
+ "tag": "sdk-v1.25.0",
+ "commit": "36669d1d1fb1e2fc17c687b97b3cf6291d5ee919",
  "cases": [
   {
    "id": "beta.agents.create#create-only-required-params",
