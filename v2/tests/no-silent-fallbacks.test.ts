@@ -40,7 +40,7 @@ afterEach(() => {
 
 const code = (expected: string) => (err: unknown) => err instanceof ApiError && err.code === expected;
 
-function mediaEnv(extra: Record<string, unknown> = {}) {
+function mediaEnv(extra: Record<string, unknown> = {}, endpoint?: string) {
   const settlements: Array<Record<string, unknown>> = [];
   const testTenant = {
     async getProfile() {
@@ -50,7 +50,7 @@ function mediaEnv(extra: Record<string, unknown> = {}) {
       return false;
     },
     async getProviderSecret() {
-      return null;
+      return endpoint ? { apiKey: "fixture", baseUrl: endpoint } : null;
     },
     async settleUsage(input: Record<string, unknown>) {
       settlements.push(input);
@@ -118,9 +118,16 @@ test("M1, P5, P6, P7: the requested model or a specific error, priced per token 
   // P7 / P6: unknown speech and transcription models have no price.
   assert.equal(media.speechCostUsd("tts-unknown", 1000), null);
   assert.equal(media.speechCostUsd("tts-1", 1_000_000), 15);
+  assert.equal(media.speechCostUsd(" OpenAI/TTS-1-HD ", 1_000_000), 30);
+  assert.equal(media.speechCostUsd("constructor", 1000), null);
+  assert.equal(media.speechCostUsd("azure/tts-1", 1000), null);
   await assert.rejects(() => media.handleSpeechRequest(env, "t", post({ input: "hi", model: "tts-unknown" })), code("model_price_unknown"));
   await assert.rejects(
     () => media.handleTranscriptionRequest(env, "t", post({ audioBase64: "AAAA", model: "gpt-4o-transcribe" })),
+    code("model_price_unknown"),
+  );
+  await assert.rejects(
+    () => media.handleTranscriptionRequest(env, "t", post({ audioBase64: "AAAA", model: "azure/gpt-transcribe" })),
     code("model_price_unknown"),
   );
   // P5: per token from usage; without usage the image is not billed at a guess.
@@ -138,6 +145,68 @@ test("M1, P5, P6, P7: the requested model or a specific error, priced per token 
     () => media.handleTranscriptionRequest(env, "t", post({ audioBase64: "AAAA", model: "whisper-1" })),
     code("transcription_duration_unknown"),
   );
+});
+
+test("V2-L107: token counts, timestamps and bad durations never create a platform charge", async () => {
+  const { env, settlements } = mediaEnv({ OPENAI_API_KEY: "fixture", MEDIA_OPENAI_BASE_URL: "http://127.0.0.1:9/v1" });
+  const transcribe = () => media.handleTranscriptionRequest(env, "t", post({ audioBase64: "AAAA", duration: 99 }));
+  for (const usage of [
+    undefined,
+    { type: "tokens", seconds: 45, input_tokens: 27 },
+    ...[null, true, "9", 0, -1].map(seconds => ({ type: "duration", seconds })),
+  ]) {
+    globalThis.fetch = (async () => Response.json({ text: "hi", usage, segments: [{ start: 0, end: 1 }] })) as typeof fetch;
+    await assert.rejects(transcribe, code("transcription_duration_unknown"));
+  }
+  globalThis.fetch = (async () => Response.json({ usage: { type: "duration", seconds: 30 } })) as typeof fetch;
+  await assert.rejects(transcribe, code("transcription_failed"));
+  assert.deepEqual(settlements, []);
+});
+
+test("V2-L107: a regional model access error never sends the recording to a fallback key or region", async () => {
+  const { env, settlements } = mediaEnv({ OPENAI_API_KEY: "fixture-platform" }, "https://eu.api.openai.com/v1");
+  const calls: string[] = [];
+  globalThis.fetch = (async (url: string) => {
+    calls.push(String(url));
+    return Response.json({ error: { message: "This project cannot access that model." } }, { status: 403 });
+  }) as typeof fetch;
+  await assert.rejects(() => media.handleTranscriptionRequest(env, "t", post({ audioBase64: "AAAA" })),
+    (e: unknown) => e instanceof ApiError && e.status === 403 && e.code === "transcription_failed");
+  assert.deepEqual(calls, ["https://eu.api.openai.com/v1/audio/transcriptions"]);
+  assert.deepEqual(settlements, []);
+});
+
+test("V2-L107: OpenAI audio shutdowns are explicit and scoped to the provider, including regional BYOK", async (t) => {
+  const { env, settlements } = mediaEnv({ OPENAI_API_KEY: "fixture" });
+  const regional = mediaEnv({}, "https://eu.api.openai.com/v1");
+  const custom = mediaEnv({}, "https://tenant.invalid/v1");
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls++;
+    return new Response("fixture", { headers: { "Content-Type": "audio/mpeg" } });
+  }) as typeof fetch;
+  const speech = (target: Env, model?: string) => media.handleSpeechRequest(target, "t", post({ input: "Hi", model }));
+  const transcribe = (target: Env, model: string) => media.handleTranscriptionRequest(target, "t", post({ audioBase64: "AAAA", model }));
+  t.mock.method(Date, "now", () => Date.UTC(2027, 0, 5, 23, 59, 59));
+  assert.equal((await speech(env)).status, 200);
+  assert.equal(settlements.length, 1);
+  t.mock.method(Date, "now", () => Date.UTC(2027, 0, 6));
+  for (const model of [undefined, "OpenAI/GPT-4O-MINI-TTS", "tts-1", "tts-1-hd", "gpt-4o-mini-tts-2025-12-15"]) {
+    await assert.rejects(() => speech(env, model), code("model_retired"));
+    await assert.rejects(() => speech(regional.env, model), code("model_retired"));
+  }
+  t.mock.method(Date, "now", () => Date.UTC(2027, 0, 20));
+  await assert.rejects(() => transcribe(regional.env, "gpt-4o-mini-transcribe-2025-03-20"), code("model_retired"));
+  t.mock.method(Date, "now", () => Date.UTC(2027, 1, 26));
+  await assert.rejects(() => transcribe(env, "openai/whisper-1"),
+    (e: unknown) => e instanceof ApiError && e.code === "model_retired" && e.replacement === "gpt-transcribe");
+  await assert.rejects(() => transcribe(regional.env, "gpt-4o-transcribe"), code("model_retired"));
+  assert.equal(calls, 1);
+  assert.equal(settlements.length, 1);
+  assert.deepEqual(regional.settlements, []);
+  assert.equal((await speech(custom.env, "tts-1")).status, 200);
+  assert.equal(calls, 2);
+  assert.equal(custom.settlements.at(-1)?.byok, true);
 });
 
 test("P8: an ElevenLabs LLM without its own rate is unpriced", () => {

@@ -68,7 +68,7 @@ test("returns HTTP 410 V1_OPERATION_RETIRED for retired legacy API paths on API 
   const env = { ...CAMELAI_INGRESS, V2: { fetch: native } };
 
   for (const host of ["run.camelai.com", "agents.camelai.dev"]) {
-    for (const path of ["/v1", "/v1/agents", "/v1/models", "/%76%31/agents", "/clients/old"]) {
+    for (const path of ["/v1", "/v1/agents", "/v1/models", "/v1/speech", "/v1/voice/sessions/test/say", "/%76%31/agents", "/clients/old"]) {
       const response = await worker.fetch(new Request(`https://${host}${path}`), env);
       assert.equal(response.status, 410, `${host}${path}`);
       assert.equal(response.headers.get("cache-control"), "no-store");

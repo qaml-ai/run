@@ -67,7 +67,7 @@ describe("boundMediaJsonReply unit bounds", () => {
 
 describe("Hosted MCP voice calls, media, presets, and stateless utilities", () => {
   it("exposes all 6 tools, executes every action with REST billing/scope/OAuth parity, and bounds replies", { timeout: 120_000 }, async (t) => {
-    let nextTranscriptText = "hello from whisper";
+    let nextTranscriptText = "hello from a file";
     let openaiVoiceCounter = 0;
     let elevenCounter = 0;
 
@@ -79,8 +79,8 @@ describe("Hosted MCP voice calls, media, presets, and stateless utilities", () =
 
       if (req.method === "POST" && url.pathname === "/v1/audio/transcriptions") {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ text: nextTranscriptText, language: "en", duration: 15 }));
-        nextTranscriptText = "hello from whisper";
+        res.end(JSON.stringify({ text: nextTranscriptText, languages: [{ code: "en" }], usage: { type: "duration", seconds: 15 } }));
+        nextTranscriptText = "hello from a file";
         return;
       }
       if (req.method === "POST" && url.pathname === "/v1/audio/speech") {
@@ -481,6 +481,9 @@ describe("Hosted MCP voice calls, media, presets, and stateless utilities", () =
 
     const speechRes = await call("media_write", { action: "speech", input: "Hello camelRun", voice: "alloy", format: "mp3" });
     assert.equal(speechRes.isError, false, speechRes.text);
+    assert.equal(speechRes.json.model, "gpt-4o-mini-tts");
+    assert.equal(speechRes.json.voice, "alloy");
+    assert.equal(speechRes.json.contentType, "audio/mpeg");
     assert.match(speechRes.json.mediaId, /^tts_/);
     assert.ok(String(speechRes.json.path).startsWith(`/v2/media/${speechRes.json.mediaId}?`));
     assert.equal(speechRes.json.audioBase64, undefined);
@@ -500,11 +503,20 @@ describe("Hosted MCP voice calls, media, presets, and stateless utilities", () =
       filename: "sample.wav",
     });
     assert.equal(trInline.isError, false, trInline.text);
-    assert.equal(trInline.json.text, "hello from whisper");
+    assert.equal(trInline.json.text, "hello from a file");
 
     const trById = await call("media_write", { action: "transcribe", mediaId: speechRes.json.mediaId });
     assert.equal(trById.isError, false, trById.text);
-    assert.equal(trById.json.text, "hello from whisper");
+    assert.equal(trById.json.text, "hello from a file");
+    for (const result of [trInline, trById]) {
+      assert.equal(result.json.model, "gpt-transcribe");
+      assert.equal(result.json.language, "en");
+      assert.equal(result.json.durationSeconds, 15);
+      assert.equal(result.json.costUsd, 0.001125);
+    }
+    const realtime = await call("media_write", { action: "speech", input: "Hi", model: "gpt-realtime-2.1-mini" });
+    assert.equal(realtime.isError, true);
+    assert.match(realtime.text, /voice\/calls/);
 
     const renderedSvg = await call("media_write", {
       action: "render_svg",

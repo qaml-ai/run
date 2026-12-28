@@ -121,6 +121,30 @@ test("retired models: explicitly naming one fails, saved preferences use the rep
     assert.ok(!offered.some((m) => m.id === HAIKU_35));
   });
 
+  await t.test("v3 docs: check Sonnet availability and update an idle session using its stored model", async () => {
+    const model = "anthropic/claude-sonnet-5-5";
+    const old = "anthropic/claude-sonnet-4-0";
+    const detail = await call("/v3/models/" + encodeURIComponent(model));
+    assert.equal(detail.status, 200, await detail.clone().text());
+    assert.equal((await detail.json() as { available: boolean }).available, true);
+    const path = "/v3/sessions/support-42";
+    const created = await call("/v3/sessions", { method: "POST", body: { key: "support-42", model: HAIKU_55 } });
+    assert.equal(created.status, 201, await created.clone().text());
+    const expectedModel = (await (await call(path)).json() as { model: string }).model;
+    assert.equal(expectedModel, HAIKU_55);
+    const patch = (next: string) => call(path + "/model", { method: "PATCH", body: { model: next, expectedModel } });
+    const refused = await expectRetired(await patch(old), "retired Sonnet") as { error: { code: string; replacement: string } };
+    assert.equal(refused.error.code, "model_retired");
+    assert.equal(refused.error.replacement, model);
+    const updated = await patch(model);
+    assert.equal(updated.status, 200, await updated.clone().text());
+    const result = await updated.json() as { model: string; changed: boolean };
+    assert.equal(result.model, model);
+    assert.equal(result.changed, true);
+    assert.equal((await patch(HAIKU_55)).status, 409, "a stale expectedModel cannot overwrite the change");
+    assert.equal(upstreamRequests.length, 0);
+  });
+
   await t.test("native API: agent create and update, runs, default model and definitions return model_retired", async () => {
     const created = await expectRetired(await call("/v2/agents/new-haiku", { method: "PUT", body: { model: HAIKU_35 } }), "create");
     assert.deepEqual(created, { error: RETIRED });

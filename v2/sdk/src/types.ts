@@ -1249,15 +1249,33 @@ export interface SwarmWaitOptions {
 export interface TranscribeInput {
   audioBase64?: string;
   file?: { arrayBuffer(): Promise<ArrayBuffer>; type?: string } | Uint8Array | ArrayBuffer;
-  filename?: string; mimeType?: string; url?: string; text?: string; model?: string; language?: string; prompt?: string;
+  filename?: string; mimeType?: string; contentType?: string; url?: string; text?: string; model?: string; language?: string; prompt?: string;
 }
-export interface TranscriptionResult { text: string; language?: string; costUsd?: number; [key: string]: unknown; }
+/** File transcription returns text without word timestamps or speaker labels. */
+export interface TranscriptionResult {
+  text: string;
+  id?: string;
+  model?: string;
+  language?: string | null;
+  durationSeconds?: number | null;
+  costUsd?: number;
+  [key: string]: unknown;
+}
 export interface SpeechInput { input: string; voice?: string; model?: string; format?: string; }
 export interface SpeechResult { audio?: Uint8Array; audioBase64?: string; contentType: string; id?: string; url?: string; costUsd?: number; }
 export interface RenderImageOptions { files?: Record<string, string | { data: string }>; }
 export interface RenderedImage { contentType: "image/png"; width: number; height: number; data: string; fallbackScripts?: string[]; }
-export interface GenerateImageInput { prompt: string; model?: string; size?: string; quality?: string; format?: string; }
-export interface ImageRecord { id: string; url?: string; contentType?: string; base64?: string; data?: Uint8Array; prompt?: string; costUsd?: number; }
+export interface GenerateImageInput {
+  prompt: string;
+  model?: string;
+  size?: string;
+  quality?: string;
+  background?: string;
+  images?: Array<{ data: string; mediaType?: string } | { mediaId: string }>;
+  /** @deprecated The service determines the output format. Read contentType on the result. */
+  format?: string;
+}
+export interface ImageRecord { id: string; url?: string; contentType?: string; sizeBytes?: number; base64?: string; data?: Uint8Array; prompt?: string; costUsd?: number; }
 
 export class CamelRunError extends Error {
   readonly code: string;
