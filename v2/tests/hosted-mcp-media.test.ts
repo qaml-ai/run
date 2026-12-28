@@ -325,6 +325,11 @@ describe("Hosted MCP voice calls, media, presets, and stateless utilities", () =
       assert.equal(byName.get("media_read")?.annotations?.destructiveHint, false);
       assert.equal(byName.get("media_write")?.annotations?.readOnlyHint, false);
       assert.equal(byName.get("media_write")?.annotations?.destructiveHint, true);
+      const mediaFields = byName.get("media_write")!.inputSchema.properties;
+      assert.match(mediaFields.model.description, /gpt-transcribe for files/);
+      assert.match(mediaFields.model.description, /gpt-4o-mini-tts for speech .*January 6, 2027/);
+      assert.match(mediaFields.model.description, /gpt-image-2\.5-flare for images/);
+      assert.match(mediaFields.language.description, /without timestamps or speaker labels/);
       assert.equal(byName.get("utilities_read")?.annotations?.readOnlyHint, true);
       assert.equal(byName.get("utilities_read")?.annotations?.destructiveHint, false);
       assert.equal(byName.get("utilities_run")?.annotations?.readOnlyHint, false);
