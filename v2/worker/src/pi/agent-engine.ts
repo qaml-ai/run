@@ -134,6 +134,7 @@ export class PiAgentEngine {
         if (!this.host.isDestroying()) {
           await recoverSubmissions(host.ctx.storage.sql, pi, runId =>
             this.activeTracker?.runId === runId && this.activeTracker.aborted);
+          await extensions.restoreMcpToolsBeforeResume(engine(this));
         }
       },
       open: async (storage, onWake) => {

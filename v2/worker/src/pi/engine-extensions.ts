@@ -68,6 +68,7 @@ import { MEMORY_FILE_PROMPT_LINE } from "./dream-core.ts";
 import { createProviderRequestExtension, refreshGenerationSpend, type BlockedImagesStore } from "./models.ts";
 import { scrubProviderError } from "./provider-errors.ts";
 import { approvalListMatches } from "../lib/approval.ts";
+import { RetryError, retry } from "../lib/reliable.ts";
 import { resolveDelegateMaxParallel } from "../lib/agent-policy.ts";
 import { DelegateSlotAvailable } from "./park-signals.ts";
 import { BG } from "./engine-shared.ts";
@@ -1596,7 +1597,8 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
 
   // Install placeholder MCP extension without eager network discovery (callers like camel-bots
   // upsert agents before activating signed MCP ACLs). Real MCP discovery happens lazily in
-  // `ensureMcpExtensionReady()` right before `executeRun` or `respondToInput`.
+  // `ensureMcpExtensionReady()` right before `executeRun` or `respondToInput`, and again in
+  // `restoreMcpToolsBeforeResume()` when an in-flight run reopens after eviction.
   if (!snap.extension("camelrun-mcp")) {
     t.registry.install(defineExtension({ name: "camelrun-mcp", tools: [] }));
   }
@@ -1745,6 +1747,41 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig, signa
     t.registry.install(defineExtension({ name: "camelrun-mcp", tools: [] }));
     t.mcpToolMeta.clear();
     t.installedMcpFingerprint = mcpFp;
+  }
+}
+
+/**
+ * V2-L108. Harness open installs an empty `camelrun-mcp` placeholder. Pi then resumes an in-flight
+ * run from `beforeResume`, which used to skip discovery, so every later call on that connection
+ * failed as missing for the rest of the run. Rediscover before resume, with a short retry. If the
+ * servers stay unreachable, fail the open so recovery retries instead of continuing with no tools.
+ */
+export async function restoreMcpToolsBeforeResume(t: Engine): Promise<void> {
+  if (t.host.isDestroying()) return;
+  const cfg = t.host.readConfigOrNull();
+  if (!cfg?.mcpServers?.length) return;
+  const active = t.host.ctx.storage.sql.exec(
+    "SELECT 1 AS ok FROM runs WHERE status IN ('running', 'input_required') LIMIT 1",
+  ).toArray();
+  if (active.length === 0) return;
+  try {
+    await retry(async () => {
+      await ensureMcpExtensionReady(t, cfg);
+      const tools = t.registry.snapshot().extension("camelrun-mcp")?.tools?.length ?? 0;
+      if (t.installedMcpFingerprint === "" && tools === 0) {
+        throw new ApiError(502, "mcp_server_unavailable", "MCP tools could not be restored after recovery");
+      }
+    }, {
+      attempts: 3,
+      baseMs: 200,
+      maxMs: 1_000,
+      jitter: false,
+      retryOn: () => true,
+      label: "restore MCP tools",
+    });
+  } catch (error) {
+    if (error instanceof RetryError) throw error.cause instanceof Error ? error.cause : error;
+    throw error;
   }
 }
 

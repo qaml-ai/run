@@ -57,6 +57,8 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
       "contact.jpg": { base64: contact.toString("base64"), binary: true },
       "big.log": { content: largeText },
       "empty.txt": { content: "" },
+      "oneline.txt": { content: "hello-one-line-without-newline" },
+      "longline.txt": { content: `LONGSTART${"x".repeat(60_000)}LONGEND` },
       "src/app.ts": { content: "export const version = 2;\nconsole.log('v2');\n" },
       "assets/pixel.png": { base64: TINY_PNG_BASE64, binary: true },
     },
@@ -230,6 +232,19 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
     assert.ok(typeof empty === "string");
     assert.equal(JSON.parse(empty).content, "");
   }
+  const oneLine = await runRead({ path: "oneline.txt" });
+  assert.equal(typeof oneLine, "string");
+  assert.equal(oneLine, "hello-one-line-without-newline");
+  assert.ok(!(oneLine as string).includes("Showing lines 1-0"));
+  const oneLineRange = await runRead({ path: "oneline.txt", start_line: 1, end_line: 1 });
+  assert.ok(typeof oneLineRange === "string");
+  assert.equal(JSON.parse(oneLineRange).content, "1: hello-one-line-without-newline");
+  const longLine = await runRead({ path: "longline.txt" });
+  assert.equal(typeof longLine, "string");
+  const longLineStr = longLine as string;
+  assert.ok(longLineStr.includes("LONGSTART"), longLineStr.slice(0, 200));
+  assert.ok(!longLineStr.includes("Showing lines 1-0"), longLineStr.slice(-200));
+  assert.ok(longLineStr.length > 0);
   const old = { path: "src/app.ts", at: "commit-v1" };
   assert.equal(await runRead(old), "export const version = 1;\nconsole.log('v1');\n");
   const historical = await runRead({ ...old, start_line: 2 });
