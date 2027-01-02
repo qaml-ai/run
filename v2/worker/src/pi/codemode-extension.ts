@@ -57,6 +57,20 @@ import {
 import { logEvent } from "../lib/reliable.ts";
 import type { Env } from "../types.ts";
 import { CODEMODE_MAX_TIMEOUT_MS } from "./codemode-attachments.ts";
+import {
+  CODEMODE_JOURNAL_RECOVERY_BYTES,
+  CODEMODE_LEGACY_JOURNAL_BYTES,
+  CODEMODE_NESTED_ARGS_BUDGET_BYTES,
+  hydrateBlob,
+  journalRecoveryMessage,
+  jsonBytes,
+  measureJournalBytes,
+  memoryReplayBlobStore,
+  nestedArgsBudgetMessage,
+  spillIfLarge,
+  sqlReplayBlobStore,
+  type CodemodeReplayBlobStore,
+} from "./codemode-replay-blobs.ts";
 
 export const DEFAULT_CODEMODE_INTERRUPT_BUDGET = 500_000;
 export const DEFAULT_CODEMODE_MEMORY_LIMIT_BYTES = VM_HEAP;
@@ -96,6 +110,8 @@ export interface CamelRunCodemodeOptions {
   maxActiveMs?: number;
   /** Fallback barrier re-check interval in ms when idle with outstanding calls (default 5 s). */
   barrierPollMs?: number;
+  /** AgentDO SQLite. Large global payloads spill here so the Pi journal stays small (V2-L108). */
+  sql?: SqlStorage;
 }
 
 type CodemodeParkCheckpoint = { activeMs: number };
@@ -188,6 +204,7 @@ export function createCamelRunCodemodeExtension(
     typeof options.barrierPollMs === "number" && Number.isFinite(options.barrierPollMs) && options.barrierPollMs > 0
       ? options.barrierPollMs
       : DEFAULT_CODEMODE_BARRIER_POLL_MS;
+  const replayBlobs = options.sql ? sqlReplayBlobStore(options.sql) : memoryReplayBlobStore();
 
   // Replace `extension.tools[0]` directly (never `wrapTool`, whose `composites` check forbids outer parks).
   const tools = extension.tools?.map((tool) =>
@@ -206,6 +223,8 @@ export function createCamelRunCodemodeExtension(
               shouldPark,
               maxActiveMs,
               barrierPollMs,
+              replayBlobs,
+              sql: options.sql,
             }),
         } as ToolRegistration)
       : tool,
@@ -379,6 +398,8 @@ async function executeParkableCodemode(
     shouldPark: CodemodeParkBarrierPredicate;
     maxActiveMs: number;
     barrierPollMs: number;
+    replayBlobs: CodemodeReplayBlobStore;
+    sql?: SqlStorage;
   },
 ): Promise<ToolExecutionResult | ToolPark> {
   // V2-L74: keep child progress and preview warnings visible even if the script discards the nested result.
@@ -413,6 +434,30 @@ async function executeParkableCodemode(
     }
     return finish(activeTimeoutResult(effectiveMaxActiveMs));
   }
+
+  // V2-L108. Measure the journal in SQLite. Loading it here would copy the same
+  // oversized state recovery is trying to survive.
+  const journalBytes = opts.sql ? measureJournalBytes(opts.sql, Number(api.taskId)) : 0;
+  if (journalBytes > CODEMODE_JOURNAL_RECOVERY_BYTES) {
+    opts.replayBlobs.deleteTask(Number(api.taskId));
+    return finish({
+      output: [{ type: "text", text: journalRecoveryMessage(journalBytes) }],
+      isError: true,
+    });
+  }
+  const spillEnabled = journalBytes <= CODEMODE_LEGACY_JOURNAL_BYTES;
+  const pendingGlobalIds = new Map<string, number[]>();
+  const globalKey = (name: string, args: unknown) => name + "\0" + (JSON.stringify(args) ?? "");
+  const enqueueGlobal = (name: string, args: unknown, id: number) => {
+    const key = globalKey(name, args);
+    const queue = pendingGlobalIds.get(key) ?? [];
+    queue.push(id);
+    pendingGlobalIds.set(key, queue);
+  };
+  const takeGlobalId = (name: string, args: unknown) => pendingGlobalIds.get(globalKey(name, args))?.shift();
+  let nestedArgBytes = 0;
+  const countedNested = new Set<number>();
+  const globalCallIds = new Set<number>();
 
   const innerController = new AbortController();
   const innerContext = withAbortSignal(innerController.signal, context);
@@ -611,15 +656,24 @@ async function executeParkableCodemode(
           vmIssued = Math.max(vmIssued, call.id);
           stateVersion++;
           // Normalize before Pi compares replayed calls with their recorded arguments.
-          const value = call.args;
-          if (call.target === "tool" && (Array.isArray(value) || typeof value === "string" ||
-              typeof value === "number" || typeof value === "boolean")) {
-            const key = replayKeys.has(call.id) ? replayKeys.get(call.id)
-              : builtinBash && call.name === "bash" && typeof value === "string" ? "command"
-              : singleArgumentKey(schemas.get(call.name), value);
-            if (key !== undefined) return runOptions.onCall({ ...call, args: { [key]: value } });
+          let issued = call;
+          if (issued.target === "global") {
+            const args = spillEnabled
+              ? spillIfLarge(opts.replayBlobs, Number(api.taskId), issued.id, "args", issued.args)
+              : issued.args;
+            issued = { ...issued, args };
+            globalCallIds.add(issued.id);
+            enqueueGlobal(issued.name, issued.args, issued.id);
           }
-          runOptions.onCall(call);
+          const value = issued.args;
+          if (issued.target === "tool" && (Array.isArray(value) || typeof value === "string" ||
+              typeof value === "number" || typeof value === "boolean")) {
+            const key = replayKeys.has(issued.id) ? replayKeys.get(issued.id)
+              : builtinBash && issued.name === "bash" && typeof value === "string" ? "command"
+              : singleArgumentKey(schemas.get(issued.name), value);
+            if (key !== undefined) return runOptions.onCall({ ...issued, args: { [key]: value } });
+          }
+          runOptions.onCall(issued);
         },
         onIdle(seq, issued) {
           lastIdleSeq = seq;
@@ -641,6 +695,20 @@ async function executeParkableCodemode(
           unansweredCalls.delete(id);
           deliveredSeq = Math.max(deliveredSeq, seq);
           stateVersion++;
+          if (outcome.ok && globalCallIds.has(id)) {
+            try {
+              innerRun.deliver(seq, now, id, {
+                ok: true,
+                value: hydrateBlob(opts.replayBlobs, Number(api.taskId), "outcome", outcome.value),
+              });
+            } catch (error) {
+              innerRun.deliver(seq, now, id, {
+                ok: false,
+                message: error instanceof Error ? error.message : String(error),
+              });
+            }
+            return;
+          }
           innerRun.deliver(seq, now, id, outcome);
         },
       };
@@ -731,6 +799,23 @@ async function executeParkableCodemode(
             }],
           };
         }
+        // V2-L108. Pi keeps every nested call's arguments in pi.live until this
+        // script finishes. Count each VM call once so replay does not double-charge.
+        if (vmCallId === undefined || !countedNested.has(vmCallId)) {
+          const next = jsonBytes(toolArgs);
+          const replayed = vmCallId !== undefined && replayKeys.has(vmCallId);
+          if (!replayed && nestedArgBytes + next > CODEMODE_NESTED_ARGS_BUDGET_BYTES) {
+            return {
+              isError: true,
+              diagnostics: [{
+                severity: "error", code: "arguments_too_large",
+                message: nestedArgsBudgetMessage(nestedArgBytes, next),
+              }],
+            };
+          }
+          nestedArgBytes += next;
+          if (vmCallId !== undefined) countedNested.add(vmCallId);
+        }
         pendingAdmissions++;
         stateVersion++;
         let nested;
@@ -793,8 +878,20 @@ async function executeParkableCodemode(
       return undefined;
     },
   };
+  const replayGlobals = [...(opts.baseToolOptions.globals ?? []), timer].map((global) => ({
+    ...global,
+    async execute(args: unknown, execApi: ToolExecutionApi, execContext: Context) {
+      const callId = takeGlobalId(global.name, args);
+      const realArgs = spillEnabled && callId !== undefined
+        ? hydrateBlob(opts.replayBlobs, Number(api.taskId), "args", args)
+        : args;
+      const value = await global.execute(realArgs, execApi, execContext);
+      if (!spillEnabled || callId === undefined) return value;
+      return spillIfLarge(opts.replayBlobs, Number(api.taskId), callId, "outcome", value) as typeof value;
+    },
+  }));
   const baseTool = createCodemodeTool({ sandbox: instrumentedSandbox, ...opts.baseToolOptions,
-    globals: [...(opts.baseToolOptions.globals ?? []), timer] });
+    globals: replayGlobals });
   try {
     const result = await baseTool.execute(sanitizedArgs, wrappedApi, innerContext);
     return finish(result);
@@ -839,6 +936,8 @@ async function executeParkableCodemode(
     await liveWatchPromise;
     await liveWatch?.stop().catch(() => {});
     await barrierInFlight?.catch(() => {});
+    // Parked scripts resume by replaying spilled pages. Drop them only when the script ends.
+    if (!parked) opts.replayBlobs.deleteTask(Number(api.taskId));
   }
 }
 

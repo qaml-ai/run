@@ -1151,6 +1151,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         env: t.host.env,
         shouldParkNestedCall: call => t.longMcpCalls.shouldPark(call),
         instanceName: () => `${t.host.getConfig().id}:root`,
+        sql: t.host.ctx.storage.sql,
         models: false,
         globals: () => {
           const current = t.host.getConfig();

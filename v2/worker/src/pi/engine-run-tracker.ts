@@ -31,6 +31,7 @@ import { markFirstOutput, readFirstToolMs } from "./run-speed.ts";
 import { flushSettlement, renewConcurrencySlotIfDue } from "./engine-billing.ts";
 import { recordEntryMeta } from "./engine-history.ts";
 import { captureTool } from "../agent/otel-tools.ts";
+import { progressNestedArgs } from "./codemode-replay-blobs.ts";
 import { recoverPendingPrompt } from "./engine-runs.ts";
 import { runVerification } from "./engine-verify.ts";
 
@@ -857,7 +858,7 @@ function processLiveProgress(t: Engine, tracker: ActiveRunTracker, live: LiveSta
   }
   for (const nested of live.nestedTools ?? []) {
     const call = { callId: nested.callId, name: nested.name, parentCallId: nested.parentCallId };
-    addToolStart(t, tracker, events, { ...call, args: nested.arguments ?? {} });
+    addToolStart(t, tracker, events, { ...call, args: progressNestedArgs(nested.arguments) });
     if (nested.status === "done") {
       addToolEnd(t, tracker, events, {
         ...call,
