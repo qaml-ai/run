@@ -571,7 +571,7 @@ Search sends supported domain filters upstream and checks returned links locally
 `webTools.fetch` domain restrictions force direct page reads with checks at every redirect. Extraction
 and screenshots refuse restricted requests because a remote browser controls its own redirects.
 Extraction requires one URL and a JSON Schema object. Unrestricted multi-site answers are disabled.
-Screenshots return an inline PNG. `includeImages` adds page image URLs. A PNG `path` must be writable.
+Screenshots return an inline PNG. A screenshot scrape waits up to 120 seconds. `includeImages` adds page image URLs. Inline `data:` images are kept when they decode as PNG, JPEG or WebP within 5 MiB; any other collected image that fails URL or image checks is skipped. A PNG `path` must be writable.
 
 ## Network policy: `network`
 

@@ -1,8 +1,12 @@
 import { BROWSER_LIMITS, decodeValidatedImage } from "../../browser.ts";
 import { EGRESS_DEADLINES } from "../../lib/egress.ts";
+import { FILE_LIMITS } from "../../lib/limits.ts";
 import { fetchWithValidatedRedirects } from "../../lib/no-redirect.ts";
 import { fetchChecked } from "../../lib/reliable.ts";
 import { requestWeb, validator, type WebOptions } from "./registry.ts";
+
+const DATA_IMAGE = /^data:image\/[a-z0-9.+-]+(?:;[a-z0-9.+-]+=[^;,]+)*;base64,([\s\S]+)$/i;
+const INLINE_IMAGE_B64 = Math.ceil(FILE_LIMITS.imageBytes * 4 / 3) + 8;
 
 export async function webExtract(args: { url?: string; schema: object; prompt?: string }, opts: WebOptions) {
   if (!args.url) throw new Error("web_extract requires a URL. Unconfined web answers are disabled.");
@@ -47,12 +51,35 @@ export async function webScreenshot(args: { url: string; fullPage?: boolean; inc
   if (args.includeImages && Array.isArray(images)) {
     for (const item of images) {
       const row = item as { url?: string; src?: string };
-      const url = typeof item === "string" ? item : row?.url ?? row?.src;
-      if (url) urls.push(validate(url).href);
+      const collected = listedImage(typeof item === "string" ? item : row?.url ?? row?.src, validate);
+      if (collected) urls.push(collected);
     }
   }
   const inline = /^data:image\/png;base64,([a-zA-Z0-9+/]+=*)$/.exec(raw);
   const image = decodeValidatedImage(inline?.[1] ?? (await downloadScreenshot(raw, opts)).bytes, provider);
   if (image.contentType !== "image/png") throw new Error("Expected a PNG screenshot");
   return { image, provider, urls, sources, usage, truncated: false };
+}
+
+/** Keep a public image URL, or a reasonably sized decoded raster data URL. Skip anything else. */
+function listedImage(raw: unknown, validate: (raw: string) => URL): string | undefined {
+  if (typeof raw !== "string") return;
+  const url = raw.trim();
+  if (!url) return;
+  if (/^data:/i.test(url)) {
+    const payload = DATA_IMAGE.exec(url)?.[1]?.replace(/\s+/g, "");
+    if (!payload || payload.length > INLINE_IMAGE_B64) return;
+    try {
+      const image = decodeValidatedImage(payload, "page image");
+      if (image.size > FILE_LIMITS.imageBytes) return;
+      return `data:${image.contentType};base64,${image.base64}`;
+    } catch {
+      return;
+    }
+  }
+  try {
+    return validate(url).href;
+  } catch {
+    return;
+  }
 }

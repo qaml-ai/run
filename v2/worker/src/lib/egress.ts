@@ -24,6 +24,11 @@ export const EGRESS_DEADLINES = Object.freeze({
   toolWebhookBytes: 1024 * 1024,
   /** One web_fetch tool call (across its redirect chain and body read). */
   webFetchMs: 30_000,
+  /**
+   * One web_screenshot scrape. Context.dev defaults to 120 s and Firecrawl to 60 s.
+   * A timeout is ambiguous, so this is the first provider's full wait, not a third of webFetchMs.
+   */
+  webScreenshotMs: 120_000,
   /** Hard cap on bytes read by web_fetch regardless of maxChars. */
   webFetchMaxBytes: 2 * 1024 * 1024,
   /** Maximum response body size read from an external MCP server. */
