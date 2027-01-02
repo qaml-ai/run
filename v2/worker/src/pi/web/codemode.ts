@@ -65,7 +65,7 @@ export function webDescription(name: WebTool): string {
         "Capture a page as a PNG.",
         call("{url, fullPage, includeImages, path}", "urls: string[], width: number, height: number, path?: string"),
         "With includeImages, urls lists page image links. Otherwise it is empty. Dimensions are pixels. Saving returns the workspace path.",
-        `The model receives the inline PNG automatically (up to ${CODEMODE_MAX_ATTACHED_IMAGES} recent distinct tool images per script). The script receives metadata only. PNG cap ${BROWSER_LIMITS.maxScreenshotBytes / 2 ** 20} MiB, hosted image timeout ${EGRESS_DEADLINES.imageDownloadMs / 1000}s, provider response cap ${EGRESS_DEADLINES.imageDownloadBytes / 2 ** 20} MiB.`,
+        `The model receives the inline PNG automatically (up to ${CODEMODE_MAX_ATTACHED_IMAGES} recent distinct tool images per script). The script receives metadata only. PNG cap ${BROWSER_LIMITS.maxScreenshotBytes / 2 ** 20} MiB, screenshot scrape timeout ${EGRESS_DEADLINES.webScreenshotMs / 1000}s, hosted image timeout ${EGRESS_DEADLINES.imageDownloadMs / 1000}s, provider response cap ${EGRESS_DEADLINES.imageDownloadBytes / 2 ** 20} MiB.`,
         closed,
       ].join(" ");
   }

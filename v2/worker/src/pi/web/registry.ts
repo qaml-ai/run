@@ -102,7 +102,7 @@ export async function requestWeb(op: Operation, opts: WebOptions) {
   }
   const credential = opts.credential;
   if (!credential) return null;
-  const timeoutMs = opts.timeoutMs ?? EGRESS_DEADLINES.webFetchMs / 3;
+  const timeoutMs = opts.timeoutMs ?? (op.kind === "screenshot" ? EGRESS_DEADLINES.webScreenshotMs : EGRESS_DEADLINES.webFetchMs / 3);
   for (const provider of opts.order ?? defaultOrder) {
     opts.signal?.throwIfAborted();
     const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(opts.signal ? [opts.signal] : [])]);

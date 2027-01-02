@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { CamelRun } from "../sdk/src/index.ts";
 import { accountSettingsPatch } from "../worker/src/types.ts";
 import { webAccess } from "../worker/src/pi/web/availability.ts";
+import { EGRESS_DEADLINES } from "../worker/src/lib/egress.ts";
 import { webExtract, webScreenshot } from "../worker/src/pi/web/pages.ts";
 import { executeWebFetch } from "../worker/src/pi/tool-guards.ts";
 import { webSearch } from "../worker/src/pi/web/search.ts";
@@ -119,6 +120,56 @@ test("schema extraction and screenshots use each backend's wire format and rejec
   await assert.rejects(webScreenshot({ url }, { credential, fetcher: async input => String(input).includes("api.context.dev")
     ? Response.json({ screenshot: { data: "https://cdn.example.org/image" } }) : Response.redirect("http://127.0.0.1/") }));
   await assert.rejects(webExtract({ schema, url }, { credential, fetcher: async () => Response.json({ json: { data: { link: "http://localhost/" } } }) }));
+});
+
+test("includeImages keeps decoded raster data URLs and skips a bad image without failing the screenshot", async () => {
+  const svg = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciLz4=";
+  const inline = "data:image/png;base64," + png;
+  const shot = await webScreenshot({ url, includeImages: true }, { credential, fetcher: async () => Response.json({
+    screenshot: { data: inline },
+    images: { data: [
+      { url: svg },
+      { url: inline },
+      { url: "https://cdn.example.org/ok.png" },
+      { url: "http://localhost/secret.png" },
+      { url: "data:image/png;base64,not-an-image" },
+      { url: "data:image/png;base64," + "A".repeat(Math.ceil(5 * 1024 * 1024 * 4 / 3) + 16) },
+    ] },
+  }) });
+  assert.equal(shot.image.base64, png);
+  assert.deepEqual(shot.urls, [inline, "https://cdn.example.org/ok.png"]);
+});
+
+test("screenshot scrapes wait past the 10s markdown budget and a timeout still stops paid fallback", async () => {
+  assert.equal(EGRESS_DEADLINES.webFetchMs / 3, 10_000);
+  assert.ok(EGRESS_DEADLINES.webScreenshotMs >= 60_000);
+  const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+  const seen: number[] = [];
+  AbortSignal.timeout = (ms: number) => { seen.push(ms); return originalTimeout(ms); };
+  let delayed;
+  try {
+    delayed = await webScreenshot({ url }, { credential, fetcher: async (input, init) => {
+      if (String(input).includes("firecrawl")) throw new Error("paid fallback");
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 30);
+        init?.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(init.signal?.reason); }, { once: true });
+      });
+      return Response.json({ screenshot: { data: "data:image/png;base64," + png } });
+    } });
+  } finally {
+    AbortSignal.timeout = originalTimeout;
+  }
+  assert.equal(delayed.image.base64, png);
+  assert.ok(seen.includes(EGRESS_DEADLINES.webScreenshotMs), seen.join(","));
+  assert.equal(seen.includes(10_000), false);
+  const calls: string[] = [];
+  await assert.rejects(webScreenshot({ url }, { credential, timeoutMs: 20, fetcher: async input => {
+    calls.push(new URL(String(input)).hostname);
+    return new Promise(resolve => setTimeout(() => resolve(Response.json({
+      screenshot: { data: "data:image/png;base64," + png },
+    })), 80));
+  } }), /Paid fallback stopped/);
+  assert.deepEqual(calls, ["api.context.dev"]);
 });
 
 test("existing native agents pick up keys and pinned search wins", async t => {
